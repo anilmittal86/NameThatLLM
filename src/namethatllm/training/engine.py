@@ -78,6 +78,25 @@ from .modeling import (
     find_compatible_champion_lora,
     load_and_slice_champion_heads,
 )
+from .reporting import audit_exported_checkpoint, generate_run_reports
+
+
+def _cuda_vram_stats_gb() -> tuple[float, float]:
+    """Returns current and peak allocated CUDA VRAM in GiB across visible devices (0.0 on CPU)."""
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    n_dev = max(torch.cuda.device_count(), 1)
+    alloc = max(float(torch.cuda.memory_allocated(i)) for i in range(n_dev)) / (1024.0 ** 3)
+    peak = max(float(torch.cuda.max_memory_allocated(i)) for i in range(n_dev)) / (1024.0 ** 3)
+    return alloc, peak
+
+
+def _save_step_telemetry(telemetry: list[dict[str, Any]], out_dir: Path) -> None:
+    """Persists per-optimizer-step telemetry JSONL into `<output_dir>/reports/training_telemetry.jsonl`."""
+    rep_dir = out_dir / "reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    lines = "\n".join(json.dumps(r) for r in telemetry)
+    (rep_dir / "training_telemetry.jsonl").write_text(lines + ("\n" if lines else ""), encoding="utf-8")
 
 
 def _setup_training_env() -> None:
@@ -420,8 +439,12 @@ def _run_stage1(
     family_margin: float,
     milestone_history: list[dict[str, Any]],
     step_callback: Any | None = None,
+    run_context: dict[str, Any] | None = None,
 ) -> None:
     """Executes Stage 1 pool pretraining with per-class weighting, opt-step milestones, and clean budget exit."""
+    if torch.cuda.is_available():
+        for i in range(max(torch.cuda.device_count(), 1)):
+            torch.cuda.reset_peak_memory_stats(i)
     max_stage1_hours = float(stage1_cfg.get("max_hours", 12.0))
     s1_start = time.time()
     max_s1_sec = max_stage1_hours * 3600.0
@@ -447,6 +470,11 @@ def _run_stage1(
 
     word_lens = [len(t.split()) for t in df_p["text"]]
     tok_lens = [min(len(t) // 4 + 1, tok_spec.max_len) for t in df_p["text"]]
+    sample_stride = max(1, len(df_p) // 4000) if len(df_p) > 0 else 1
+    raw_token_lengths = [
+        len(tok(t, add_special_tokens=False, truncation=False)["input_ids"])
+        for t in df_p["text"].iloc[::sample_stride]
+    ]
     class_dist = df_p["model"].value_counts().to_dict()
 
     def _calc_percentiles(vals: list[int]) -> dict[str, float]:
@@ -458,12 +486,14 @@ def _run_stage1(
     audit_report = {
         "source_files": pool_stats["source_counts"],
         "total_raw_rows": pool_stats["total_raw_rows"],
+        "min_len_dropped": int(pool_stats.get("min_len_dropped", 0)),
+        "conflict_rows": int(pool_stats.get("conflict_rows", 0)),
         "deduplicated_rows": pool_stats["dedup_rows"],
         "quarantined_holdout_rows": pool_stats["quarantine_dropped"],
         "retained_pool_rows": int(len(df_p)),
         "class_distribution": {str(k): int(v) for k, v in class_dist.items()},
         "word_length_percentiles": _calc_percentiles(word_lens),
-        "token_length_percentiles": _calc_percentiles(tok_lens),
+        "token_length_percentiles": _calc_percentiles(raw_token_lengths if raw_token_lengths else tok_lens),
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     audit_file = out_dir / "data_audit_report.json"
@@ -551,6 +581,52 @@ def _run_stage1(
     best_s1_bacc = -1.0
     best_s1_state: dict[str, torch.Tensor] | None = None
 
+    sched_all_idx = np.concatenate(epoch_plans) if epoch_plans else np.array([], dtype=np.int64)
+    sched_models = df_p.iloc[sched_all_idx]["model"].value_counts().to_dict() if len(sched_all_idx) > 0 else {}
+    mean_raw_mw: dict[str, float] = {}
+    mean_norm_sw: dict[str, float] = {}
+    lo_mw, hi_mw = float(mw_clip[0]), float(mw_clip[1])
+    for lbl in active_labels:
+        m_mask = df_p["model"] == lbl
+        if m_mask.any():
+            if "match_weight" in df_p.columns:
+                clipped_raw = np.clip(pd.to_numeric(df_p.loc[m_mask, "match_weight"], errors="coerce").fillna(1.0).to_numpy(dtype=np.float32), lo_mw, hi_mw)
+                mean_raw_mw[lbl] = float(clipped_raw.mean())
+            else:
+                mean_raw_mw[lbl] = 1.0
+            mean_norm_sw[lbl] = float(df_p.loc[m_mask, "_sample_weight"].mean()) if "_sample_weight" in df_p.columns else 1.0
+        else:
+            mean_raw_mw[lbl] = 1.0
+            mean_norm_sw[lbl] = 1.0
+
+    excl_hashes: set[str] = set()
+    if bench_bundle is not None:
+        excl_hashes.update(norm_text_hash(t) for t in bench_bundle[0])
+    if train_path and Path(train_path).exists() and bool(stage1_cfg.get("exclude_train_overlap", True)):
+        try:
+            df_tr_chk = pd.read_csv(train_path, usecols=["text"])
+            excl_hashes.update(norm_text_hash(t) for t in df_tr_chk["text"].dropna())
+        except Exception:
+            pass
+    zero_leak_ok = len(set(df_p["_norm_hash"]) & excl_hashes) == 0 if "_norm_hash" in df_p.columns else True
+
+    step_telemetry: list[dict[str, Any]] = run_context.setdefault("step_telemetry", []) if run_context is not None else []
+    if run_context is not None:
+        run_context["s1_eff_batch"] = int(bs1 * accum1)
+        run_context["scaler_type"] = "_ManualFP16LossScaler" if (manual_scaler1 is not None and manual_scaler1.is_enabled()) else ("GradScaler" if (scaler1 is not None and getattr(scaler1, "is_enabled", lambda: False)()) else "None")
+        data_ctx = run_context.setdefault("data_audit_context", {})
+        data_ctx.update({
+            "audit_report": audit_report,
+            "pool_class_counts": {lbl: int(class_dist.get(lbl, 0)) for lbl in active_labels},
+            "scheduled_class_counts": {lbl: int(sched_models.get(lbl, 0)) for lbl in active_labels},
+            "mean_raw_match_weight": mean_raw_mw,
+            "mean_norm_sample_weight": mean_norm_sw,
+            "stage1_class_weights": {lbl: float(stage1_class_weights[sub_lab2i[lbl]].item()) for lbl in active_labels if lbl in sub_lab2i},
+            "raw_token_lengths": [int(x) for x in raw_token_lengths],
+            "max_len": int(tok_spec.max_len),
+            "zero_leak_verified": bool(zero_leak_ok),
+        })
+
     def _snapshot_trainable() -> dict[str, torch.Tensor]:
         return {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
 
@@ -559,6 +635,8 @@ def _run_stage1(
     global_step1 = 0
     opt_step1 = 0
     skipped_steps1 = 0
+    s1_samples_seen = 0
+    s1_tokens_seen = 0
     stop_stage1 = False
     for ep in range(epochs1):
         if stop_stage1:
@@ -578,7 +656,12 @@ def _run_stage1(
         bucket_sampler.set_epoch(ep)
         loader1 = DataLoader(ds_ep, batch_sampler=bucket_sampler, collate_fn=collate_fn_s1)
         n_batches1 = len(loader1)
+        n_ep_samples = len(ds_ep)
         opt1.zero_grad(set_to_none=True)
+        win_t0 = time.perf_counter()
+        win_samples = 0
+        win_tokens = 0
+        win_loss_sum = 0.0
         for step_idx, batch in enumerate(loader1):
             global_step1 += 1
             mb_ids = batch["input_ids"].to(device)
@@ -605,12 +688,19 @@ def _run_stage1(
                     if s1_supcon_w > 0.0
                     else (Z_s1 * 0.0).sum()
                 )
-                eff_accum = (
-                    min(accum1, n_batches1 - (step_idx - (step_idx % accum1)))
-                    if (step_idx // accum1) == ((n_batches1 - 1) // accum1) and (n_batches1 % accum1 != 0)
-                    else accum1
+                win_start_b = step_idx - (step_idx % accum1)
+                win_end_b = min(win_start_b + accum1, n_batches1)
+                win_target_samples = max(
+                    min(win_end_b * bs1, n_ep_samples) - win_start_b * bs1,
+                    int(mb_ids.shape[0]),
                 )
-                loss = (loss_ce + s1_supcon_w * loss_sup) / max(eff_accum, 1)
+                unweighted_loss = loss_ce + s1_supcon_w * loss_sup
+                loss = unweighted_loss * (float(mb_ids.shape[0]) / float(win_target_samples))
+
+            mb_n = int(mb_ids.shape[0])
+            win_samples += mb_n
+            win_tokens += int(mb_mask.sum().item())
+            win_loss_sum += float(unweighted_loss.item()) * mb_n
 
             if scaler1 is not None and getattr(scaler1, "is_enabled", lambda: False)():
                 scaler1.scale(loss).backward()
@@ -621,6 +711,7 @@ def _run_stage1(
 
             did_step_now = (step_idx + 1) % accum1 == 0 or (step_idx + 1) == n_batches1
             if did_step_now:
+                grad_metrics: dict[str, float] = {}
                 did_step = _step_with_grad_guard(
                     model,
                     opt1,
@@ -628,9 +719,37 @@ def _run_stage1(
                     scaler=scaler1,
                     manual_scaler=manual_scaler1,
                     max_grad_norm=1.0,
+                    metrics_out=grad_metrics,
                 )
                 skipped_steps1 += int(not did_step)
                 opt_step1 += 1
+                s1_samples_seen += win_samples
+                s1_tokens_seen += win_tokens
+                step_sec = max(time.perf_counter() - win_t0, 1e-6)
+                lr_step = float(sched1.get_last_lr()[0]) if hasattr(sched1, "get_last_lr") else 0.0
+                v_alloc, v_peak = _cuda_vram_stats_gb()
+                mean_win_loss = win_loss_sum / max(win_samples, 1)
+                step_telemetry.append({
+                    "stage": 1,
+                    "epoch": int(ep + 1),
+                    "opt_step": int(opt_step1),
+                    "samples_seen": int(s1_samples_seen),
+                    "tokens_seen": int(s1_tokens_seen),
+                    "loss": float(mean_win_loss),
+                    "loss_plain": float(mean_win_loss),
+                    "loss_centered": None,
+                    "lr": lr_step,
+                    "grad_norm": float(grad_metrics.get("grad_norm", float("nan"))),
+                    "grad_norm_lora": float(grad_metrics.get("grad_norm_lora", float("nan"))),
+                    "grad_norm_head": float(grad_metrics.get("grad_norm_head", float("nan"))),
+                    "skipped": bool(not did_step),
+                    "step_sec": float(step_sec),
+                    "samples_per_sec": float(win_samples / step_sec),
+                    "tokens_per_sec": float(win_tokens / step_sec),
+                    "vram_alloc_gb": float(v_alloc),
+                    "vram_peak_gb": float(v_peak),
+                    "fp16_scale": float(manual_scaler1.scale) if (manual_scaler1 is not None and manual_scaler1.is_enabled()) else None,
+                })
 
                 if bench_bundle is not None and eval_steps1 > 0 and opt_step1 % eval_steps1 == 0 and (total_opt_steps1 - opt_step1) > 25:
                     _, _, sub_texts, sub_y, _ = bench_bundle
@@ -650,6 +769,8 @@ def _run_stage1(
                         batch_size=bench_eval_bs,
                         out_dir=out_dir,
                         history=milestone_history,
+                        samples_seen=s1_samples_seen,
+                        elapsed_sec=float(time.time() - s1_start),
                     )
                     last_sub_bacc = float(m_sub["bacc"])
                     if last_sub_bacc > best_s1_bacc:
@@ -689,13 +810,18 @@ def _run_stage1(
                     except Exception as e:
                         print(f"[Trainer Stage 1 Warning] Auto-save failed at opt step {opt_step1}: {e}")
 
+                win_t0 = time.perf_counter()
+                win_samples = 0
+                win_tokens = 0
+                win_loss_sum = 0.0
+
             if global_step1 % 200 == 0:
                 elapsed_m = (time.time() - s1_start) / 60.0
                 lr_now = sched1.get_last_lr()[0] if hasattr(sched1, "get_last_lr") else 0.0
                 scale_str = f" | Scale: {manual_scaler1.scale:.0f}" if (manual_scaler1 is not None and manual_scaler1.is_enabled()) else ""
                 print(
                     f"[Trainer Stage 1] Epoch {ep + 1}/{epochs1} Step {step_idx + 1}/{n_batches1} (Opt {opt_step1}/{total_opt_steps1}, Global {global_step1}/{total_steps1}) "
-                    f"| Loss: {loss.item() * max(eff_accum, 1):.4f} | LR: {lr_now:.2e}{scale_str} | Skipped: {skipped_steps1} | Elapsed: {elapsed_m:.1f}m"
+                    f"| Loss: {float(unweighted_loss.item()):.4f} | LR: {lr_now:.2e}{scale_str} | Skipped: {skipped_steps1} | Elapsed: {elapsed_m:.1f}m"
                 )
 
             if (time.time() - s1_start) >= max_s1_sec:
@@ -709,6 +835,11 @@ def _run_stage1(
         del ds_ep, loader1, bucket_sampler
 
     opt1.zero_grad(set_to_none=True)
+    if run_context is not None:
+        run_context["s1_samples_seen"] = int(s1_samples_seen)
+        run_context["s1_supcon_weight"] = float(s1_supcon_w)
+        run_context["stage1_sec"] = float(sum(float(r["step_sec"]) for r in step_telemetry if int(r.get("stage", 0)) == 1))
+    _save_step_telemetry(step_telemetry, out_dir)
     if bench_bundle is not None:
         full_texts, full_y, _, sub_y, sub_idx_arr = bench_bundle
         _, full_lg = _evaluate_bench_checkpoint(
@@ -727,9 +858,18 @@ def _run_stage1(
             batch_size=bench_eval_bs,
             out_dir=out_dir,
             history=milestone_history,
+            samples_seen=s1_samples_seen,
+            elapsed_sec=float(time.time() - s1_start),
         )
         sub_idx_arr = np.asarray(sub_idx_arr, dtype=np.int64)
         end_sub_bacc = float(balanced_accuracy_score(sub_y, full_lg[sub_idx_arr].argmax(axis=1)))
+        if milestone_history and milestone_history[-1].get("tag") == "S1_End_Full":
+            milestone_history[-1]["sub_bacc"] = end_sub_bacc
+            milestone_history[-1]["sub_n_samples"] = int(len(sub_y))
+            try:
+                (out_dir / "milestone_history.json").write_text(json.dumps(milestone_history, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         if best_s1_state is not None and bool(stage1_cfg.get("restore_best_before_stage2", True)) and best_s1_bacc > end_sub_bacc + 0.005:
             print(
                 f"[Trainer Stage 1] Restoring best milestone weights (Sub BAcc={best_s1_bacc*100:.2f}% > End Sub BAcc={end_sub_bacc*100:.2f}%) before Stage 2."
@@ -785,6 +925,7 @@ def _run_stage2(
     family_margin: float,
     supcon_weight: float,
     step_callback: Any | None = None,
+    run_context: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Executes Stage 2 prompt-grouped contrastive fine-tuning, SWA averaging, and OOF/Ridge calibration."""
     if bool(stage2_cfg.get("freeze_backbone", False)):
@@ -804,8 +945,17 @@ def _run_stage2(
     num_classes = len(active_labels)
     print(f"[Trainer] Stage 2 Fine-Tuning on {train_path} ({len(df_tr)} samples, {num_classes} classes)...")
 
+    if run_context is not None:
+        data_ctx2 = run_context.setdefault("data_audit_context", {})
+        data_ctx2["stage2_samples"] = int(len(df_tr))
+        data_ctx2["stage2_class_counts"] = {k: int(v) for k, v in df_tr["model"].value_counts().to_dict().items()}
+
     bs2 = int(stage2_cfg.get("batch_size", 2))
     accum2 = int(stage2_cfg.get("gradient_accumulation_steps", 1))
+    if run_context is not None:
+        run_context["s2_eff_batch"] = int(bs2 * accum2)
+        run_context["s2_micro_batch"] = int(bs2)
+        run_context["s2_accum_steps"] = int(accum2)
     collate_fn = functools.partial(collate_text_batch, pad_token_id=tok_spec.pad_id)
     ds2 = TextSequenceDataset(
         df_tr["text"].tolist(),
@@ -867,20 +1017,31 @@ def _run_stage2(
         scaler2, manual_scaler2 = adapter.build_scalers(precision, device)
         if manual_scaler2 is not None and manual_scaler2.is_enabled():
             print(f"[Trainer Stage 2] Enabled _ManualFP16LossScaler (initial scale={manual_scaler2.scale:.1f})")
+        step_telemetry2: list[dict[str, Any]] = run_context.setdefault("step_telemetry", []) if run_context is not None else []
         s2_boost_hard = bool(train_cfg.get("boost_hard_sisters", True))
         model.train()
         global_step2 = 0
+        opt_step2 = 0
         skipped_steps2 = 0
+        s2_samples_seen = 0
+        s2_tokens_seen = 0
         s2_start = time.time()
         for ep in range(epochs2):
             sampler2.set_epoch(ep)
             opt2.zero_grad(set_to_none=True)
+            win_t02 = time.perf_counter()
+            win_samples2 = 0
+            win_tokens2 = 0
+            win_loss_sum2 = 0.0
+            win_plain_sum2 = 0.0
+            win_cent_sum2 = 0.0
+            win_groups2 = 0
             for step_idx, batch in enumerate(loader2):
                 global_step2 += 1
                 win_start = step_idx - (step_idx % max(accum2, 1))
                 eff_accum2 = min(accum2, n_batches2 - win_start) if (accum2 > 1 and win_start + accum2 > n_batches2) else max(accum2, 1)
                 sup_ramp = min(1.0, float(global_step2) / float(supcon_warmup_batches))
-                _, loss2_p, loss2_c = train_prompt_group_step(
+                loss2_tot, loss2_p, loss2_c = train_prompt_group_step(
                     model=model,
                     opt=opt2,
                     input_ids=batch["input_ids"].to(device),
@@ -899,11 +1060,52 @@ def _run_stage2(
                     boost_hard_sisters=s2_boost_hard,
                     manual_scaler=manual_scaler2,
                 )
+                win_samples2 += int(batch["input_ids"].shape[0])
+                win_tokens2 += int(batch["attention_mask"].sum().item())
+                win_loss_sum2 += float(loss2_tot)
+                win_plain_sum2 += float(loss2_p)
+                win_cent_sum2 += float(loss2_c)
+                win_groups2 += 1
                 if (step_idx + 1) % max(accum2, 1) == 0 or (step_idx + 1) == n_batches2:
+                    grad_metrics2: dict[str, float] = {}
                     did_step = _step_with_grad_guard(
-                        model, opt2, sched2, scaler=scaler2, manual_scaler=manual_scaler2, max_grad_norm=1.0
+                        model, opt2, sched2, scaler=scaler2, manual_scaler=manual_scaler2, max_grad_norm=1.0, metrics_out=grad_metrics2
                     )
                     skipped_steps2 += int(not did_step)
+                    opt_step2 += 1
+                    s2_samples_seen += win_samples2
+                    s2_tokens_seen += win_tokens2
+                    step_sec2 = max(time.perf_counter() - win_t02, 1e-6)
+                    lr2_step = float(sched2.get_last_lr()[0]) if hasattr(sched2, "get_last_lr") else 0.0
+                    v_alloc2, v_peak2 = _cuda_vram_stats_gb()
+                    step_telemetry2.append({
+                        "stage": 2,
+                        "epoch": int(ep + 1),
+                        "opt_step": int(opt_step2),
+                        "samples_seen": int(s2_samples_seen),
+                        "tokens_seen": int(s2_tokens_seen),
+                        "loss": float(win_loss_sum2 / max(win_groups2, 1)),
+                        "loss_plain": float(win_plain_sum2 / max(win_groups2, 1)),
+                        "loss_centered": float(win_cent_sum2 / max(win_groups2, 1)),
+                        "lr": lr2_step,
+                        "grad_norm": float(grad_metrics2.get("grad_norm", float("nan"))),
+                        "grad_norm_lora": float(grad_metrics2.get("grad_norm_lora", float("nan"))),
+                        "grad_norm_head": float(grad_metrics2.get("grad_norm_head", float("nan"))),
+                        "skipped": bool(not did_step),
+                        "step_sec": float(step_sec2),
+                        "samples_per_sec": float(win_samples2 / step_sec2),
+                        "tokens_per_sec": float(win_tokens2 / step_sec2),
+                        "vram_alloc_gb": float(v_alloc2),
+                        "vram_peak_gb": float(v_peak2),
+                        "fp16_scale": float(manual_scaler2.scale) if (manual_scaler2 is not None and manual_scaler2.is_enabled()) else None,
+                    })
+                    win_t02 = time.perf_counter()
+                    win_samples2 = 0
+                    win_tokens2 = 0
+                    win_loss_sum2 = 0.0
+                    win_plain_sum2 = 0.0
+                    win_cent_sum2 = 0.0
+                    win_groups2 = 0
                     if did_step and swa_enabled and ep == (epochs2 - 1) and step_idx >= swa_min_step:
                         swa_steps += 1
                         for p in trainable_params:
@@ -918,6 +1120,11 @@ def _run_stage2(
                         f"| Plain: {loss2_p:.4f} | Centered: {loss2_c:.4f} | LR: {lr2_now:.2e}{scale2_str} "
                         f"| Skipped: {skipped_steps2} | Elapsed: {elapsed_s2_m:.1f}m"
                     )
+
+        if run_context is not None:
+            run_context["stage2_sec"] = float(sum(float(r["step_sec"]) for r in step_telemetry2 if int(r.get("stage", 0)) == 2))
+            run_context["s2_supcon_weight"] = float(supcon_s2_target)
+        _save_step_telemetry(step_telemetry2, out_dir)
 
         if swa_enabled and swa_steps > 0:
             print(f"[Trainer] Applying SWA weight averaging across {swa_steps} steps in final Stage 2 epoch...")
@@ -1242,7 +1449,13 @@ def run_training_pipeline(
         print(f"[Trainer] Phase 3 Family Gate Training Complete: {gate_res}")
         return out_dir
 
+    pipeline_start = time.time()
     milestone_history: list[dict[str, Any]] = []
+    run_context: dict[str, Any] = {
+        "step_telemetry": [],
+        "data_audit_context": {"max_len": int(tok_spec.max_len)},
+        "s1_samples_seen": 0,
+    }
     stage1_cfg = train_cfg.get("stage1", {})
     _, _, bench_eval_bs = adapter.adjust_stage1_batch_config(stage1_cfg, precision)
     bench_sub_size = int(stage1_cfg.get("eval_subset_size", 540))
@@ -1284,6 +1497,7 @@ def run_training_pipeline(
             family_margin=family_margin,
             milestone_history=milestone_history,
             step_callback=step_callback,
+            run_context=run_context,
         )
 
     stage2_cfg = train_cfg.get("stage2", {})
@@ -1309,7 +1523,31 @@ def run_training_pipeline(
         family_margin=family_margin,
         supcon_weight=supcon_weight,
         step_callback=step_callback,
+        run_context=run_context,
     )
+
+    weight_audit: dict[str, Any] | None = None
+    if not is_specialist:
+        try:
+            audit_texts = list(bench_bundle[0][:16]) if bench_bundle is not None else []
+            if not audit_texts and train_path and Path(train_path).exists():
+                audit_texts = pd.read_csv(train_path, usecols=["text"])["text"].dropna().astype(str).head(16).tolist()
+            weight_audit = audit_exported_checkpoint(
+                out_dir,
+                model,
+                tok,
+                tok_spec,
+                audit_texts,
+                device,
+                precision.compute_dtype,
+                class_labels=active_labels,
+            )
+            print(
+                f"[Trainer] Checkpoint Weight Audit ({weight_audit['overall_status']}): "
+                + ", ".join(f"{k}={v['status']}" for k, v in weight_audit["checks"].items())
+            )
+        except Exception as e:
+            print(f"[Trainer] Weight audit note: {e}")
 
     if is_specialist:
         try:
@@ -1465,67 +1703,127 @@ def run_training_pipeline(
                         print(f"[Trainer] Note updating meta.json: {e}")
         except Exception as e:
             print(f"[Trainer] Benchmark holdout evaluation note: {e}")
-    elif not is_specialist and bench_bundle is not None:
-        try:
-            full_texts, full_y, _, _, _ = bench_bundle
-            bench_extras: dict[str, Any] = {}
-            m_plain, _ = _evaluate_bench_checkpoint(
-                model=model,
-                tok=tok,
-                texts=full_texts,
-                y_true=full_y,
-                max_len=tok_spec.max_len,
-                device=device,
-                compute_dtype=precision.compute_dtype,
-                drop_first_token=tok_spec.drop_first_token,
-                tag="S2_Final_Plain",
-                end_id=tok_spec.end_id,
-                cls_id=tok_spec.cls_id,
-                pad_id=tok_spec.pad_id,
-                batch_size=bench_eval_bs,
-                blend_centered=0.0,
-                out_dir=out_dir,
-                history=milestone_history,
-                eval_extras_out=bench_extras,
-            )
-            print_prediction_table(m_plain, header="FINAL STAGE 2 BENCH-1800 (PLAIN HEAD)")
-            m_sk = bench_extras.get("plain_sinkhorn", {})
-            m_bl = bench_extras.get("blend_global_approx", {})
-            m_bsk = bench_extras.get("blend_global_approx_sinkhorn", {})
-            if m_sk:
-                print(
-                    f"[Bench-1800 Calibration] Plain={m_plain['bacc']*100:.2f}% | "
-                    f"Plain+Sink={m_sk['bacc']*100:.2f}% (Gem4={m_sk['gem_within_bacc']*100:.2f}%) | "
-                    f"Blend(GlobalApprox)={m_bl['bacc']*100:.2f}% | Blend(GlobalApprox)+Sink={m_bsk['bacc']*100:.2f}% (3.7v3.8={m_bsk['sister_37_38_acc']*100:.2f}%)"
+    elif not is_specialist:
+        eval_out_for_report: dict[str, Any] = {}
+        eval_arrays_for_report: dict[str, Any] = {}
+        eval_y_for_report: np.ndarray | None = None
+        if bench_bundle is not None:
+            try:
+                full_texts, full_y, _, _, _ = bench_bundle
+                bench_extras: dict[str, Any] = {}
+                m_plain, _ = _evaluate_bench_checkpoint(
+                    model=model,
+                    tok=tok,
+                    texts=full_texts,
+                    y_true=full_y,
+                    max_len=tok_spec.max_len,
+                    device=device,
+                    compute_dtype=precision.compute_dtype,
+                    drop_first_token=tok_spec.drop_first_token,
+                    tag="S2_Final_Plain",
+                    end_id=tok_spec.end_id,
+                    cls_id=tok_spec.cls_id,
+                    pad_id=tok_spec.pad_id,
+                    batch_size=bench_eval_bs,
+                    blend_centered=0.0,
+                    out_dir=out_dir,
+                    history=milestone_history,
+                    eval_extras_out=bench_extras,
+                    samples_seen=int(run_context.get("s1_samples_seen", 0)),
+                    elapsed_sec=float(time.time() - pipeline_start),
                 )
-            cm_arr = np.asarray(m_plain["confusion_matrix"], dtype=np.int64)
-            print("\n=== PROBLEM-CLASS TOP CONFUSION SINKS (BENCH-1800) ===")
-            for cname in PROBLEM_WATCH_CLASSES:
-                c_i = LAB2I.get(cname)
-                if c_i is None:
-                    continue
-                row = cm_arr[c_i]
-                top_sinks = sorted(
-                    ((LABELS[j], int(row[j])) for j in range(K) if j != c_i and row[j] > 0),
-                    key=lambda x: -x[1],
-                )[:3]
-                print(f"  {cname:<18} | true={int(row.sum()):3d} pred={int(cm_arr[:, c_i].sum()):3d} correct={int(row[c_i]):3d} | top sinks: {top_sinks}")
-
-            eval_out = {"plain": m_plain, **bench_extras, "milestone_history": milestone_history, "oof_report": oof_report}
-            (out_dir / "benchmark_1800_eval.json").write_text(json.dumps(eval_out, indent=2), encoding="utf-8")
-            meta_p = out_dir / "meta.json"
-            if meta_p.exists():
-                m_d = json.loads(meta_p.read_text(encoding="utf-8"))
-                m_d["bench_1800_plain_bacc"] = float(m_plain["bacc"])
-                m_d["bench_1800_gem4_bacc"] = float(m_plain["gem_within_bacc"])
-                m_d["bench_1800_37_38_acc"] = float(m_plain["sister_37_38_acc"])
+                print_prediction_table(m_plain, header="FINAL STAGE 2 BENCH-1800 (PLAIN HEAD)")
+                m_sk = bench_extras.get("plain_sinkhorn", {})
+                m_bl = bench_extras.get("blend_global_approx", {})
+                m_bsk = bench_extras.get("blend_global_approx_sinkhorn", {})
                 if m_sk:
-                    m_d["bench_1800_plain_sink_bacc"] = float(m_sk["bacc"])
-                if m_bsk:
-                    m_d["bench_1800_blend_sink_bacc"] = float(m_bsk["bacc"])
-                meta_p.write_text(json.dumps(m_d, indent=2), encoding="utf-8")
+                    print(
+                        f"[Bench-1800 Calibration] Plain={m_plain['bacc']*100:.2f}% | "
+                        f"Plain+Sink={m_sk['bacc']*100:.2f}% (Gem4={m_sk['gem_within_bacc']*100:.2f}%) | "
+                        f"Blend(GlobalApprox)={m_bl['bacc']*100:.2f}% | Blend(GlobalApprox)+Sink={m_bsk['bacc']*100:.2f}% (3.7v3.8={m_bsk['sister_37_38_acc']*100:.2f}%)"
+                    )
+                cm_arr = np.asarray(m_plain["confusion_matrix"], dtype=np.int64)
+                print("\n=== PROBLEM-CLASS TOP CONFUSION SINKS (BENCH-1800) ===")
+                for cname in PROBLEM_WATCH_CLASSES:
+                    c_i = LAB2I.get(cname)
+                    if c_i is None:
+                        continue
+                    row = cm_arr[c_i]
+                    top_sinks = sorted(
+                        ((LABELS[j], int(row[j])) for j in range(K) if j != c_i and row[j] > 0),
+                        key=lambda x: -x[1],
+                    )[:3]
+                    print(f"  {cname:<18} | true={int(row.sum()):3d} pred={int(cm_arr[:, c_i].sum()):3d} correct={int(row[c_i]):3d} | top sinks: {top_sinks}")
+
+                array_keys = ("Z_eval", "logits_plain", "logits_blend", "probs_plain_sinkhorn", "probs_sinkhorn")
+                eval_arrays_for_report = {k: bench_extras.pop(k) for k in array_keys if k in bench_extras}
+                eval_out_for_report = {"plain": m_plain, **bench_extras}
+                eval_y_for_report = np.asarray(full_y, dtype=np.int64)
+
+                eval_out = {"plain": m_plain, **bench_extras, "milestone_history": milestone_history, "oof_report": oof_report}
+                (out_dir / "benchmark_1800_eval.json").write_text(json.dumps(eval_out, indent=2), encoding="utf-8")
+                meta_p = out_dir / "meta.json"
+                if meta_p.exists():
+                    m_d = json.loads(meta_p.read_text(encoding="utf-8"))
+                    m_d["bench_1800_plain_bacc"] = float(m_plain["bacc"])
+                    m_d["bench_1800_gem4_bacc"] = float(m_plain["gem_within_bacc"])
+                    m_d["bench_1800_37_38_acc"] = float(m_plain["sister_37_38_acc"])
+                    if m_sk:
+                        m_d["bench_1800_plain_sink_bacc"] = float(m_sk["bacc"])
+                    if m_bsk:
+                        m_d["bench_1800_blend_sink_bacc"] = float(m_bsk["bacc"])
+                    meta_p.write_text(json.dumps(m_d, indent=2), encoding="utf-8")
+            except Exception as e:
+                print(f"[Trainer] 18-class benchmark evaluation note: {e}")
+
+        try:
+            total_params = sum(int(p.numel()) for p in model.parameters())
+            trainable_params = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
+            attn_impl = str(getattr(getattr(base_model, "config", None), "_attn_implementation", ""))
+            model_context = {
+                "backbone_name": backbone_name,
+                "backbone_family": adapter.family_name,
+                "keep_layers": keep_layers,
+                "layers": layers,
+                "hidden_size": hidden_size,
+                "total_dim": int(model.total_dim),
+                "max_len": int(tok_spec.max_len),
+                "total_params": total_params,
+                "trainable_params": trainable_params,
+                "compute_dtype": str(precision.compute_dtype),
+                "flash_attn": "flash" in attn_impl.lower(),
+                "scaler_type": run_context.get("scaler_type", "None"),
+                "s1_eff_batch": run_context.get("s1_eff_batch", "auto"),
+                "s2_eff_batch": run_context.get("s2_eff_batch", "auto"),
+                "s2_micro_batch": run_context.get("s2_micro_batch"),
+                "s2_accum_steps": run_context.get("s2_accum_steps"),
+                "stage1_sec": float(run_context.get("stage1_sec", 0.0)),
+                "stage2_sec": float(run_context.get("stage2_sec", 0.0)),
+                "s1_supcon_weight": run_context.get("s1_supcon_weight"),
+                "s2_supcon_weight": run_context.get("s2_supcon_weight"),
+                "per_layer_layernorm": len(getattr(model, "norms", [])) > 0,
+                "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+                "gpu_count": int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
+                "total_vram_gb": float(precision.total_vram_gb),
+                "total_wall_sec": float(time.time() - pipeline_start),
+            }
+            rep_dir = generate_run_reports(
+                out_dir,
+                train_cfg=train_cfg,
+                data_audit_context=run_context.get("data_audit_context", {}),
+                model_context=model_context,
+                step_telemetry=run_context.get("step_telemetry", []),
+                milestone_history=milestone_history,
+                eval_results=eval_out_for_report,
+                oof_report=oof_report,
+                eval_arrays=eval_arrays_for_report,
+                y_true=eval_y_for_report,
+                class_labels=active_labels,
+                weight_audit=weight_audit,
+            )
+            print(f"[Trainer] Generated run reports and charts in {rep_dir}")
         except Exception as e:
-            print(f"[Trainer] 18-class benchmark evaluation note: {e}")
+            print(f"[Trainer] Report generation note: {e}")
 
     if step_callback is not None:
         try:

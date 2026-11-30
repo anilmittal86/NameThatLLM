@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,47 @@ try:
     import modal
 except ImportError:
     modal = None
+
+def download_run_reports(
+    remote_run_dir: str,
+    local_reports_root: Path | None = None,
+    volume: Any | None = None,
+) -> Path:
+    """Downloads `<remote_run_dir>/reports/` from Modal Volume to `local_reports/<run_name>_<timestamp>/`."""
+    clean = str(remote_run_dir).replace("\\", "/").strip().strip("/")
+    if clean.startswith("checkpoints/"):
+        clean = clean[len("checkpoints/") :]
+    if clean.endswith("/reports"):
+        clean = clean[: -len("/reports")]
+    run_name = Path(clean).name or "run"
+    remote_reports = f"{clean}/reports"
+
+    vol = volume if volume is not None else modal.Volume.from_name("ntl-checkpoints")
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    dest_root = Path(local_reports_root) if local_reports_root is not None else (repo_root / "local_reports")
+    local_dir = dest_root / f"{run_name}_{ts}"
+    local_dir.mkdir(parents=True, exist_ok=True)
+
+    file_type = getattr(getattr(getattr(modal, "volume", None), "FileEntryType", None), "FILE", 1) if modal is not None else 1
+    entries = vol.listdir(remote_reports, recursive=True)
+    downloaded = 0
+    for entry in entries:
+        e_type = getattr(entry, "type", file_type)
+        if e_type != file_type:
+            continue
+        epath = str(getattr(entry, "path", "")).replace("\\", "/")
+        if not epath:
+            continue
+        rel_sub = epath.split("/reports/", 1)[1] if "/reports/" in epath else Path(epath).name
+        target_p = local_dir / rel_sub
+        target_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"".join(vol.read_file(epath))
+        target_p.write_bytes(payload)
+        downloaded += 1
+
+    print(f"[Modal Sync] Downloaded {downloaded} report file(s) from '/checkpoints/{remote_reports}' -> {local_dir}")
+    return local_dir
+
 
 if modal is not None:
     app = modal.App("ntl-inhouse-trainer")
@@ -41,6 +83,8 @@ if modal is not None:
             "safetensors>=0.4.0",
             "huggingface_hub>=0.24.0",
             "fastparquet>=2024.5.0",
+            "matplotlib>=3.8.0",
+            "scipy>=1.11.0",
             "pytest>=8.0.0",
         )
         .pip_install(
@@ -1666,7 +1710,16 @@ if modal is not None:
             res = eval_bge_cloud_worker.remote(eval_path="/datasets/clean_benchmark_1800_rows.parquet")
             print(f"[Modal Launcher] BGE Eval Plain BAcc={res.get('bacc_plain', 0.0)*100:.2f}% | NLL={res.get('nll_plain', 0.0):.4f}")
         else:
-            print(f"[Modal Launcher] Cloud training finished: {train_cloud_worker.remote(config_path=config)}")
+            remote_out = str(train_cloud_worker.remote(config_path=config))
+            print(f"[Modal Launcher] Cloud training finished: {remote_out}")
+            try:
+                local_rep_dir = download_run_reports(remote_out, volume=checkpoints_volume)
+                print(f"[Modal Launcher] Open reports at: {local_rep_dir}")
+            except Exception as e:
+                print(
+                    f"[Modal Sync Warning] Could not auto-download reports ({e}). "
+                    f"Re-run anytime with: python scripts/modal_trainer.py --sync-reports-only {remote_out}"
+                )
 
     @app.local_entrypoint()
     def main(
@@ -1699,11 +1752,22 @@ if __name__ == "__main__":
     parser.add_argument("--eval-data", default="local_data/clean_benchmark_1800_rows.parquet")
     parser.add_argument("--save-preds", default="local_data/clean_benchmark_1800_predictions.npz")
     parser.add_argument("--spawn", action="store_true")
+    parser.add_argument(
+        "--sync-reports-only",
+        type=str,
+        default=None,
+        help="Download <remote_run_dir>/reports/ from Modal ntl-checkpoints Volume without starting a GPU",
+    )
     args = parser.parse_args()
 
     if modal is None:
         print("Error: modal package not installed. Run 'pip install modal' and 'modal setup'.")
         sys.exit(1)
+
+    if args.sync_reports_only:
+        local_dir = download_run_reports(args.sync_reports_only)
+        print(f"[Modal Launcher] Reports synced locally to: {local_dir}")
+        sys.exit(0)
 
     if args.spawn:
         call = modal.Function.from_name("ntl-inhouse-trainer", "train_cloud_worker").spawn(config_path=args.config)

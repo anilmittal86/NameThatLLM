@@ -13,7 +13,7 @@ if str(WORKSPACE_DIR / "scripts") not in sys.path:
 if str(WORKSPACE_DIR / "src") not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR / "src"))
 
-from data_preparation import build_clean_master_pool_v2  # noqa: E402
+from data_preparation import build_clean_master_pool_v2, build_clean_master_pool_v3  # noqa: E402
 from namethatllm.config import LABELS  # noqa: E402
 
 
@@ -183,6 +183,114 @@ class TestDataPreparationV2(unittest.TestCase):
             self.assertEqual(df_top.iloc[0]["n_present_clean"], 2)
             self.assertEqual(df_top.iloc[0]["n_missing"], len(LABELS) - 2)
             self.assertTrue((df_slots["prompt_canon"] == "p001").any())
+
+    def test_v3_relaxes_fidelity_and_rescues_high_reasoning_kimi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            crt_dir = data_dir / "external_datasets" / "crtproduction"
+            crt_dir.mkdir(parents=True)
+
+            bench_text = _make_passage("v3_bench")
+            train_text = _make_passage("v3_train")
+            pd.DataFrame({"text": [bench_text], "model": ["gpt-5.5"]}).to_parquet(
+                data_dir / "clean_benchmark_1800_rows.parquet", index=False
+            )
+            pd.DataFrame({"text": [train_text], "model": ["gpt-5.5"], "prompt_id": ["p_tr"]}).to_csv(
+                data_dir / "train.csv", index=False
+            )
+
+            qwen_686 = _make_passage("qwen_686")
+            kimi_high = _make_passage("kimi_high_ok")
+            kimi_off = _make_passage("kimi_off_drop")
+            kimi_high_kb = _make_passage("kimi_high_kb_drop")
+
+            crt_rows = [
+                {
+                    "text": qwen_686,
+                    "model": "qwen3.8-max",
+                    "source_dataset": "drjcfmd/ntl-generated-v2",
+                    "prompt_canon": "p_q",
+                    "match_weight": 1.0,
+                    "gen_reasoning": "unknown",
+                    "flag_gemini37_routing_risk": False,
+                    "flag_train_prompt_regen": False,
+                    "flag_near_train_prompt": False,
+                    "flag_kb_proxy_after_ruling": False,
+                },
+                {
+                    "text": kimi_high,
+                    "model": "kimi-k3",
+                    "source_dataset": "willrice/name-that-llm-openrouter-harvest",
+                    "prompt_canon": "p_k",
+                    "match_weight": 1.0,
+                    "gen_reasoning": "high",
+                    "flag_gemini37_routing_risk": False,
+                    "flag_train_prompt_regen": False,
+                    "flag_near_train_prompt": False,
+                    "flag_kb_proxy_after_ruling": False,
+                },
+                {
+                    "text": kimi_off,
+                    "model": "kimi-k3",
+                    "source_dataset": "willrice/name-that-llm-openrouter-harvest",
+                    "prompt_canon": "p_k",
+                    "match_weight": 1.0,
+                    "gen_reasoning": "off",
+                    "flag_gemini37_routing_risk": False,
+                    "flag_train_prompt_regen": False,
+                    "flag_near_train_prompt": False,
+                    "flag_kb_proxy_after_ruling": False,
+                },
+                {
+                    "text": kimi_high_kb,
+                    "model": "kimi-k3",
+                    "source_dataset": "willrice/name-that-llm-openrouter-harvest",
+                    "prompt_canon": "p_k",
+                    "match_weight": 1.0,
+                    "gen_reasoning": "high",
+                    "flag_gemini37_routing_risk": False,
+                    "flag_train_prompt_regen": False,
+                    "flag_near_train_prompt": False,
+                    "flag_kb_proxy_after_ruling": True,
+                },
+            ]
+            pd.DataFrame(crt_rows).to_parquet(crt_dir / "ntl_open_pool.parquet", index=False)
+            pd.DataFrame(
+                [
+                    {"source_dataset": "drjcfmd/ntl-generated-v2", "model": "qwen3.8-max", "fidelity_ratio": 0.6860},
+                    {"source_dataset": "willrice/name-that-llm-openrouter-harvest", "model": "kimi-k3", "fidelity_ratio": 0.4010},
+                ]
+            ).to_csv(crt_dir / "fidelity_by_source.csv", index=False)
+            pd.DataFrame(
+                [
+                    {
+                        "scope": "within one source",
+                        "source_dataset": "willrice/name-that-llm-openrouter-harvest",
+                        "model": "kimi-k3",
+                        "gen_reasoning": "high",
+                        "fidelity_ratio": 0.6694,
+                    },
+                    {
+                        "scope": "all sources",
+                        "source_dataset": None,
+                        "model": "kimi-k3",
+                        "gen_reasoning": "high",
+                        "fidelity_ratio": 0.8092,
+                    },
+                ]
+            ).to_csv(crt_dir / "fidelity_by_reasoning.csv", index=False)
+            pd.DataFrame(
+                [{"prompt_canon": "p_k", "prompt_text": "Describe X.", "panel_labels": 2, "passages": 2}]
+            ).to_parquet(crt_dir / "prompts.parquet", index=False)
+
+            df_v3, _, _ = build_clean_master_pool_v3(data_dir=data_dir, n_gap_panels=5)
+            self.assertTrue((data_dir / "clean_master_pool_v3.parquet").exists())
+            texts_v3 = set(df_v3["text"])
+            self.assertEqual(texts_v3, {qwen_686, kimi_high})
+            self.assertNotIn(kimi_off, texts_v3)
+            self.assertNotIn(kimi_high_kb, texts_v3)
+            kimi_fid = float(df_v3.loc[df_v3["text"] == kimi_high, "source_fidelity"].iloc[0])
+            self.assertAlmostEqual(kimi_fid, 0.6694, places=4)
 
 
 if __name__ == "__main__":

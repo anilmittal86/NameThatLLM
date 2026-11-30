@@ -240,7 +240,7 @@ def test_resume_from_checkpoint_fail_fast_on_incompatible_heads():
 def test_clean_code_ast_guard_no_backbone_heuristics_or_inline_stdlib():
     """AST guard ensures shared training modules contain zero model-name heuristics, 1024 checks, or inline stdlib imports."""
     pkg_dir = Path(__file__).resolve().parent.parent / "src" / "namethatllm" / "training"
-    guarded_files = ("engine.py", "data.py", "losses.py", "evaluation.py", "embeddings.py", "gates.py")
+    guarded_files = ("engine.py", "data.py", "losses.py", "evaluation.py", "embeddings.py", "gates.py", "reporting.py")
     forbidden_tokens = ("deberta", "qwen", "bge")
     stdlib_names = {"copy", "functools", "gc", "hashlib", "json", "math", "os", "pathlib", "shutil", "time", "types"}
 

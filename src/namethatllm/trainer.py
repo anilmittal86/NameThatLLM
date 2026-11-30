@@ -73,6 +73,7 @@ from .training.modeling import (
     find_compatible_champion_lora,
     load_and_slice_champion_heads,
 )
+from .training.reporting import audit_exported_checkpoint, generate_run_reports
 
 run_bge_v2_stage1 = run_encoder_stage1
 

@@ -645,12 +645,17 @@ class TestTrainer(unittest.TestCase):
         self.assertAlmostEqual(float(w.mean()), 1.0, places=4)
         self.assertLess(float(w.max()), 3.0)
 
-        # 3. V2 exclusive selection when both v1 and v2 exist
+        # 3. V3/V2 exclusive selection when multiple pool versions exist
         selected = _select_stage1_pool_files(
             [Path("/in/clean_master_pool_v2.parquet"), Path("/in/clean_master_pool.parquet"), Path("/in/pool_v4.parquet")],
             use_v2_only=True,
         )
         self.assertEqual([p.name for p in selected], ["clean_master_pool_v2.parquet"])
+        selected_v3 = _select_stage1_pool_files(
+            [Path("/in/clean_master_pool_v2.parquet"), Path("/in/clean_master_pool_v3.parquet"), Path("/in/clean_master_pool.parquet")],
+            use_v2_only=True,
+        )
+        self.assertEqual([p.name for p in selected_v3], ["clean_master_pool_v3.parquet"])
 
         # 4. Per-class weight mapping (no blind glm-5.3-flash inflation)
         cw = _build_class_weight_tensor(
@@ -707,8 +712,9 @@ class TestTrainer(unittest.TestCase):
 
             quotas = {m: 2 for m in LABELS}
             quotas["kimi-k3"] = 5  # oversample beyond 2 available rows
+            from transformers import PretrainedConfig
             mock_bb = MockHiddenStatesModel(hidden_size=32, num_layers=4)
-            mock_bb.config = SimpleNamespace(hidden_size=32, num_hidden_layers=4)
+            mock_bb.config = PretrainedConfig(hidden_size=32, num_hidden_layers=4)
             cfg = {
                 "backbone": "mock-qwen",
                 "fresh_init": True,

@@ -5,6 +5,7 @@ Shared Multi-Layer LoRA Architecture, FP16 Dynamic Loss Scaling, Optimizer Group
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +202,28 @@ class _ManualFP16LossScaler:
                 self._growth_tracker = 0
 
 
+def _partition_grad_params(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    """Splits trainable params with gradients into backbone/LoRA params vs. classifier head/norm params."""
+    if hasattr(model, "backbone") and isinstance(getattr(model, "backbone"), nn.Module):
+        bb_params = [p for p in model.backbone.parameters() if p.requires_grad and p.grad is not None]
+        bb_ids = {id(p) for p in bb_params}
+        head_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None and id(p) not in bb_ids]
+        return bb_params, head_params
+    bb_params, head_params = [], []
+    has_named_split = any("lora" in n.lower() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None)
+    for name, p in model.named_parameters():
+        if not p.requires_grad or p.grad is None:
+            continue
+        if has_named_split:
+            if "lora" in name.lower() or "backbone" in name.lower():
+                bb_params.append(p)
+            else:
+                head_params.append(p)
+        else:
+            bb_params.append(p)
+    return bb_params, head_params
+
+
 def _step_with_grad_guard(
     model: nn.Module,
     opt: torch.optim.Optimizer,
@@ -208,8 +231,10 @@ def _step_with_grad_guard(
     scaler: Any | None = None,
     max_grad_norm: float = 1.0,
     manual_scaler: _ManualFP16LossScaler | None = None,
+    metrics_out: dict[str, float] | None = None,
+    head_max_grad_norm: float | None = None,
 ) -> bool:
-    """Steps optimizer/scheduler safely, skipping update if any trainable gradient is non-finite."""
+    """Steps optimizer/scheduler safely, skipping non-finite grads and clipping LoRA vs. head independently."""
     use_manual = manual_scaler is not None and manual_scaler.is_enabled()
     use_scaler = (not use_manual) and scaler is not None and getattr(scaler, "is_enabled", lambda: False)()
     if use_manual:
@@ -228,9 +253,24 @@ def _step_with_grad_guard(
                 print("[Trainer Warning] Non-finite gradient detected; skipping optimizer step to protect weights.")
                 if use_scaler:
                     scaler.update()
+            if metrics_out is not None:
+                metrics_out["grad_norm_lora"] = float("nan")
+                metrics_out["grad_norm_head"] = float("nan")
+                metrics_out["grad_norm"] = float("nan")
             opt.zero_grad(set_to_none=True)
             return False
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+
+    backbone_params, head_params = _partition_grad_params(model)
+    eff_head_norm = float(max_grad_norm if head_max_grad_norm is None else head_max_grad_norm)
+    gn_lora_t = torch.nn.utils.clip_grad_norm_(backbone_params, max_grad_norm) if backbone_params else None
+    gn_head_t = torch.nn.utils.clip_grad_norm_(head_params, eff_head_norm) if head_params else None
+    gn_lora = float(gn_lora_t.item() if isinstance(gn_lora_t, torch.Tensor) else (gn_lora_t or 0.0))
+    gn_head = float(gn_head_t.item() if isinstance(gn_head_t, torch.Tensor) else (gn_head_t or 0.0))
+    gn_combined = math.hypot(gn_lora, gn_head)
+    if metrics_out is not None:
+        metrics_out["grad_norm_lora"] = gn_lora
+        metrics_out["grad_norm_head"] = gn_head
+        metrics_out["grad_norm"] = gn_combined
     if use_scaler:
         scaler.step(opt)
         scaler.update()
@@ -323,15 +363,9 @@ def export_compatible_checkpoint(
     adapter_dir = out_p / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
     if hasattr(model.backbone, "save_pretrained"):
-        try:
-            model.backbone.save_pretrained(str(adapter_dir))
-        except Exception as e:
-            print(f"[Trainer] Note on saving adapter: {e}")
+        model.backbone.save_pretrained(str(adapter_dir))
     elif hasattr(model, "save_pretrained"):
-        try:
-            model.save_pretrained(str(adapter_dir))
-        except Exception as e:
-            print(f"[Trainer] Note on saving model: {e}")
+        model.save_pretrained(str(adapter_dir))
 
     heads_dict = {}
     for i, norm in enumerate(model.norms):
@@ -378,6 +412,24 @@ def export_compatible_checkpoint(
             V_top64=res["V_top64"].astype(np.float32),
             layers=np.array(layers, dtype=np.int32),
         )
+
+    def _require_nonempty_file(path: Path) -> None:
+        if not path.is_file() or path.stat().st_size <= 0:
+            raise RuntimeError(f"Checkpoint export validation failed: missing or empty {path}")
+
+    _require_nonempty_file(out_p / "heads.safetensors")
+    _require_nonempty_file(out_p / "meta.json")
+    if hasattr(model.backbone, "peft_config"):
+        _require_nonempty_file(adapter_dir / "adapter_config.json")
+        st_path = adapter_dir / "adapter_model.safetensors"
+        bin_path = adapter_dir / "adapter_model.bin"
+        has_st = st_path.is_file() and st_path.stat().st_size > 0
+        has_bin = bin_path.is_file() and bin_path.stat().st_size > 0
+        if not (has_st or has_bin):
+            raise RuntimeError(
+                f"Checkpoint export validation failed: missing or empty adapter weights in {adapter_dir} "
+                "(expected adapter_model.safetensors or adapter_model.bin)"
+            )
 
     return out_p
 

@@ -5,6 +5,7 @@ Dataset Loading, Zero-Leak Quarantine, Conflict-Free Deduplication, Sample Weigh
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -43,12 +44,21 @@ def norm_text_hash(text: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()
 
 
+_POOL_VERSION_RE = re.compile(r"clean_master_pool_v(\d+)", re.IGNORECASE)
+
+
 def _select_stage1_pool_files(pool_list: list[Path], use_v2_only: bool = True) -> list[Path]:
-    """Prefers clean_master_pool_v2 files exclusively when present so v1 rows are not mixed back in."""
+    """Prefers the highest clean_master_pool_v<N> (e.g. v3 > v2) exclusively when present."""
     if use_v2_only:
-        v2_files = [p for p in pool_list if "clean_master_pool_v2" in Path(p).name.lower()]
-        if v2_files:
-            return v2_files
+        versioned: dict[int, list[Path]] = {}
+        for p in pool_list:
+            m = _POOL_VERSION_RE.search(Path(p).name)
+            if m:
+                ver = int(m.group(1))
+                if ver >= 2:
+                    versioned.setdefault(ver, []).append(p)
+        if versioned:
+            return versioned[max(versioned)]
     return list(pool_list)
 
 
@@ -130,8 +140,10 @@ def load_clean_stage1_pool(
     allowed = set(active_labels) if active_labels is not None else set(LABELS)
     df_p = df_p.dropna(subset=["text", "model"])
     df_p["text"] = df_p["text"].astype(str)
+    rows_before_min_len = len(df_p)
     if min_char_len > 0:
         df_p = df_p[df_p["text"].str.strip().str.len() >= min_char_len]
+    min_len_dropped = int(rows_before_min_len - len(df_p))
     df_p = df_p[df_p["model"].isin(allowed)].reset_index(drop=True)
 
     df_p["_hash"] = [_text_hash(t) for t in df_p["text"]]
@@ -207,6 +219,7 @@ def load_clean_stage1_pool(
     stats = {
         "source_counts": pool_source_counts,
         "total_raw_rows": int(total_raw_rows),
+        "min_len_dropped": int(min_len_dropped),
         "dedup_rows": int(dedup_rows),
         "quarantine_dropped": int(quarantine_dropped),
         "conflict_rows": int(n_conflict_rows),
@@ -234,9 +247,10 @@ def load_zero_leak_stage1_pool(
     train_hashes = set(df_train["text"].map(norm_text_hash))
 
     excl_hashes = bench_hashes | train_hashes
+    v3_path = datasets_dir / "clean_master_pool_v3.parquet"
     v2_path = datasets_dir / "clean_master_pool_v2.parquet"
     v1_path = datasets_dir / "clean_master_pool.parquet"
-    master_path = v2_path if v2_path.exists() else v1_path
+    master_path = v3_path if v3_path.exists() else (v2_path if v2_path.exists() else v1_path)
 
     df_master, _ = load_clean_stage1_pool(
         pool_list=[master_path],
@@ -259,7 +273,7 @@ def load_zero_leak_stage1_pool(
     master_hashes = set(df_master["nh"])
     parts = [df_master[["text", "model", "priority", "match_weight", "nh"]]]
     pool_v4_path = datasets_dir / "pool_v4.parquet"
-    if not v2_path.exists() and pool_v4_path.exists():
+    if not v3_path.exists() and not v2_path.exists() and pool_v4_path.exists():
         df_v4 = pd.read_parquet(pool_v4_path, columns=["text", "model"])
         df_v4 = df_v4[df_v4["model"].isin(LABELS)].copy()
         df_v4["nh"] = df_v4["text"].map(norm_text_hash)
@@ -479,7 +493,8 @@ class BucketedLengthBatchSampler(Sampler[list[int]]):
         indices = np.arange(len(self.lengths))
         if self.shuffle:
             rng.shuffle(indices)
-        batches = []
+        full_batches: list[list[int]] = []
+        tail_batches: list[list[int]] = []
         for s in range(0, len(indices), self.bucket_size):
             bucket = indices[s : s + self.bucket_size]
             lens = np.array([self.lengths[i] for i in bucket], dtype=np.float64)
@@ -487,8 +502,12 @@ class BucketedLengthBatchSampler(Sampler[list[int]]):
                 lens = lens + rng.uniform(-12.0, 12.0, size=len(bucket))
             sorted_bucket = bucket[np.argsort(lens)]
             for b in range(0, len(sorted_bucket), self.batch_size):
-                batches.append(sorted_bucket[b : b + self.batch_size].tolist())
+                chunk = sorted_bucket[b : b + self.batch_size].tolist()
+                if len(chunk) == self.batch_size:
+                    full_batches.append(chunk)
+                else:
+                    tail_batches.append(chunk)
         if self.shuffle:
-            rng.shuffle(batches)
-        for batch in batches:
+            rng.shuffle(full_batches)
+        for batch in full_batches + tail_batches:
             yield batch

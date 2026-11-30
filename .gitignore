@@ -13,6 +13,7 @@ venv/
 
 # Local data, logs, and scratch directories
 local_data/*
+local_reports/
 data/
 kaggle_logs/
 kaggle_output/

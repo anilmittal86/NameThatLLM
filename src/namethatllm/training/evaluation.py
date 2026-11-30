@@ -465,6 +465,8 @@ def _evaluate_bench_checkpoint(
     out_dir: Path | None = None,
     history: list[dict[str, Any]] | None = None,
     eval_extras_out: dict[str, Any] | None = None,
+    samples_seen: int | None = None,
+    elapsed_sec: float | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Evaluates Bench-1800 (or subset) with train/inference tokenization parity and logs problem-class metrics."""
     ds_eval = TextSequenceDataset(texts, None, None, tok, max_len=max_len, end_id=end_id, cls_id=cls_id)
@@ -486,7 +488,11 @@ def _evaluate_bench_checkpoint(
                 logits_p_parts.append(lg_b.float().cpu().numpy())
 
     Z_eval = np.vstack(z_parts)
-    logits = np.vstack(logits_p_parts)
+    logits_plain_arr = np.vstack(logits_p_parts)
+    logits = logits_plain_arr
+    if eval_extras_out is not None:
+        eval_extras_out["Z_eval"] = Z_eval.astype(np.float32, copy=False)
+        eval_extras_out["logits_plain"] = logits_plain_arr.astype(np.float32, copy=False)
     if blend_centered > 0.0 or eval_extras_out is not None:
         w_p = model.plain_head.weight.detach().float().cpu().numpy()
         b_p = model.plain_head.bias.detach().float().cpu().numpy()
@@ -498,6 +504,9 @@ def _evaluate_bench_checkpoint(
             eval_extras_out["plain_sinkhorn"] = compute_detailed_metrics(np.log(np.clip(res_grp["probs_plain_sinkhorn"], 1e-8, 1.0)), y_true)
             eval_extras_out["blend_global_approx"] = compute_detailed_metrics(res_grp["logits_blend"], y_true)
             eval_extras_out["blend_global_approx_sinkhorn"] = compute_detailed_metrics(np.log(np.clip(res_grp["probs_sinkhorn"], 1e-8, 1.0)), y_true)
+            eval_extras_out["logits_blend"] = res_grp["logits_blend"]
+            eval_extras_out["probs_plain_sinkhorn"] = res_grp["probs_plain_sinkhorn"]
+            eval_extras_out["probs_sinkhorn"] = res_grp["probs_sinkhorn"]
         if blend_centered > 0.0:
             logits = res_grp["logits_blend"]
 
@@ -528,6 +537,10 @@ def _evaluate_bench_checkpoint(
         "sister_37_38_acc": metrics["sister_37_38_acc"],
         "watch": {k: pc_map[k] for k in PROBLEM_WATCH_CLASSES if k in pc_map},
     }
+    if samples_seen is not None:
+        entry["samples_seen"] = int(samples_seen)
+    if elapsed_sec is not None:
+        entry["elapsed_sec"] = float(elapsed_sec)
     if history is not None:
         history.append(entry)
     if out_dir is not None:

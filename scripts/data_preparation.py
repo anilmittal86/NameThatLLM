@@ -65,6 +65,21 @@ def load_fidelity_map(fidelity_csv: Path) -> dict[tuple[str, str], float]:
     return out
 
 
+def load_reasoning_fidelity_map(reasoning_csv: Path) -> dict[tuple[str, str, str], float]:
+    """Loads `(source_dataset_or_empty, model, gen_reasoning) -> fidelity_ratio` from `fidelity_by_reasoning.csv`."""
+    if not reasoning_csv.exists():
+        return {}
+    df = pd.read_csv(reasoning_csv, usecols=["scope", "source_dataset", "model", "gen_reasoning", "fidelity_ratio"])
+    out: dict[tuple[str, str, str], float] = {}
+    for scope, src, mdl, reas, ratio in zip(
+        df["scope"], df["source_dataset"], df["model"], df["gen_reasoning"], df["fidelity_ratio"]
+    ):
+        if pd.notna(mdl) and pd.notna(reas) and pd.notna(ratio):
+            src_key = str(src).strip() if pd.notna(src) and str(scope).strip() == "within one source" else ""
+            out[(src_key, str(mdl).strip(), str(reas).strip().lower())] = float(ratio)
+    return out
+
+
 def is_clean_single_paragraph(raw_text: str, norm_text: str, min_words: int = 36, max_words: int = 275) -> bool:
     """Checks competition single-paragraph constraints: no newlines, no markdown list/heading, valid length."""
     if not norm_text or "\n" in raw_text or "\r" in raw_text:
@@ -92,6 +107,7 @@ def filter_text_rows(
     require_known_fidelity: bool = False,
     min_words: int = 36,
     max_words: int = 275,
+    override_fidelity_col: Optional[str] = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Standardizes and strictly filters one source DataFrame into the canonical pool schema."""
     stats = {"input": len(df_in), "kept": 0, "skipped_leak": 0, "skipped_blacklist": 0, "skipped_fidelity": 0, "skipped_format": 0}
@@ -103,13 +119,18 @@ def filter_text_rows(
     models = df_in["model"].astype(str).str.strip().tolist()
     weights = df_in[weight_col].tolist() if (weight_col and weight_col in df_in.columns) else [default_weight] * len(df_in)
     pcanons = df_in["prompt_canon"].tolist() if "prompt_canon" in df_in.columns else [None] * len(df_in)
+    ovr_fids = (
+        df_in[override_fidelity_col].tolist()
+        if (override_fidelity_col and override_fidelity_col in df_in.columns)
+        else [None] * len(df_in)
+    )
     sub_srcs = (
         df_in[sub_source_col].astype(str).str.strip().tolist()
         if (sub_source_col and sub_source_col in df_in.columns)
         else [sub_source_override or source_name] * len(df_in)
     )
 
-    for raw_text, model, raw_w, raw_pc, sub_src in zip(texts, models, weights, pcanons, sub_srcs):
+    for raw_text, model, raw_w, raw_pc, sub_src, ovr_fid in zip(texts, models, weights, pcanons, sub_srcs, ovr_fids):
         if model not in LABEL_SET or not isinstance(raw_text, str):
             stats["skipped_format"] += 1
             continue
@@ -127,9 +148,10 @@ def filter_text_rows(
             stats["skipped_blacklist"] += 1
             continue
 
-        fid_val: Optional[float] = None
-        if fidelity_map is not None:
+        fid_val: Optional[float] = float(ovr_fid) if (ovr_fid is not None and pd.notna(ovr_fid)) else None
+        if fid_val is None and fidelity_map is not None:
             fid_val = fidelity_map.get((sub_src, model))
+        if fidelity_map is not None or override_fidelity_col is not None:
             if fid_val is None and require_known_fidelity:
                 stats["skipped_fidelity"] += 1
                 continue
@@ -168,12 +190,16 @@ def filter_text_rows(
 def load_crt_v17_reference(
     crt_dir: Path,
     min_fidelity: float = 0.70,
+    rescue_kimi_high_reasoning: bool = False,
 ) -> tuple[pd.DataFrame, dict[tuple[str, str], float], set[str], set[str], dict[str, str]]:
     """
     Loads CRT v17 (`ntl_open_pool.parquet`, `fidelity_by_source.csv`, `gemini37_unverified.parquet`).
+    When `rescue_kimi_high_reasoning=True`, `kimi-k3` rows with `gen_reasoning == "high"` and zero CRT
+    risk flags use reasoning-level fidelity so high-reasoning passages from mixed OpenRouter sources are kept.
     Returns `(df_crt, fidelity_map, bad_texts, good_gemini37_texts, prompt_canon_map)`.
     """
     fidelity_map = load_fidelity_map(crt_dir / "fidelity_by_source.csv")
+    reasoning_fid_map = load_reasoning_fidelity_map(crt_dir / "fidelity_by_reasoning.csv")
     op_path = crt_dir / "ntl_open_pool.parquet"
     cols = [
         "text",
@@ -186,11 +212,31 @@ def load_crt_v17_reference(
         "flag_near_train_prompt",
         "flag_kb_proxy_after_ruling",
     ]
-    df_crt = pd.read_parquet(op_path, columns=cols)
+    try:
+        import pyarrow.parquet as pq
+
+        avail_cols = set(pq.read_schema(op_path).names)
+        read_cols = cols + (["gen_reasoning"] if "gen_reasoning" in avail_cols else [])
+    except Exception:
+        read_cols = cols
+    df_crt = pd.read_parquet(op_path, columns=read_cols)
     norms = [normalize_text(t) for t in df_crt["text"]]
     df_crt["norm_text"] = norms
 
-    fids = [fidelity_map.get((str(s).strip(), str(m).strip())) for s, m in zip(df_crt["source_dataset"], df_crt["model"])]
+    reas_vals = (
+        [str(r).strip().lower() if pd.notna(r) else "" for r in df_crt["gen_reasoning"]]
+        if "gen_reasoning" in df_crt.columns
+        else [""] * len(df_crt)
+    )
+    fids = []
+    for s, m, r in zip(df_crt["source_dataset"], df_crt["model"], reas_vals):
+        s_str, m_str = str(s).strip(), str(m).strip()
+        base_f = fidelity_map.get((s_str, m_str))
+        if rescue_kimi_high_reasoning and m_str == "kimi-k3" and r == "high" and (base_f is None or base_f < float(min_fidelity)):
+            reas_f = reasoning_fid_map.get((s_str, m_str, "high"), reasoning_fid_map.get(("", m_str, "high")))
+            fids.append(reas_f if reas_f is not None else max(float(min_fidelity), float(base_f) if base_f is not None else float(min_fidelity)))
+        else:
+            fids.append(base_f)
     df_crt["src_fid"] = fids
 
     flag_bad = (
@@ -219,6 +265,7 @@ def load_crt_v17_reference(
             prompt_canon_map[nh] = str(pc).strip()
 
     clean_crt = df_crt.loc[~flag_bad.to_numpy() & ~low_fid_or_unrated].copy()
+    bad_texts -= set(clean_crt["norm_text"])
     return clean_crt, fidelity_map, bad_texts, good_gemini37_texts, prompt_canon_map
 
 
@@ -342,17 +389,22 @@ def build_prompt_canon_gap_targets(
     return df_top, df_slots
 
 
-def build_clean_master_pool_v2(
+def _build_clean_master_pool(
     data_dir: Path = Path("local_data"),
     min_fidelity: float = 0.70,
     min_words: int = 36,
     max_words: int = 275,
     include_legacy_pools: bool = False,
     n_gap_panels: int = 3000,
+    rescue_kimi_high_reasoning: bool = False,
+    output_filename: str = "clean_master_pool_v2.parquet",
+    id_prefix: str = "clean_pool_v2_",
+    gap_prefix: str = "prompt_canon_gap",
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Builds `clean_master_pool_v2.parquet` and prioritized `prompt_canon` gap targets."""
+    """Builds a purified clean master pool parquet and prioritized `prompt_canon` gap targets."""
+    pool_tag = output_filename.replace(".parquet", "").upper()
     print("=" * 72)
-    print(f"BUILDING CLEAN MASTER POOL V2 (min_fidelity >= {min_fidelity:.2f})")
+    print(f"BUILDING {pool_tag} (min_fidelity >= {min_fidelity:.2f}, rescue_kimi_high={rescue_kimi_high_reasoning})")
     print("=" * 72)
 
     bench_path = data_dir / "clean_benchmark_1800_rows.parquet"
@@ -374,6 +426,7 @@ def build_clean_master_pool_v2(
     clean_crt, fidelity_map, bad_crt_texts, good_gem37_texts, prompt_canon_map = load_crt_v17_reference(
         crt_dir=crt_dir,
         min_fidelity=min_fidelity,
+        rescue_kimi_high_reasoning=rescue_kimi_high_reasoning,
     )
     print(
         f"CRT v17 loaded: clean_rows={len(clean_crt):,}, blacklisted_texts={len(bad_crt_texts):,}, "
@@ -466,6 +519,7 @@ def build_clean_master_pool_v2(
         require_known_fidelity=True,
         min_words=min_words,
         max_words=max_words,
+        override_fidelity_col="src_fid" if rescue_kimi_high_reasoning else None,
     )
     parts.append(p_crt)
     print(f"  [crtproduction_open_pool_v17] {st_crt}")
@@ -506,7 +560,7 @@ def build_clean_master_pool_v2(
     bad_g37_leaks = int(((df_dedup["model"] == "gemini-3.7-flash") & (~df_dedup["norm_text"].isin(good_gem37_texts))).sum())
     assert bad_g37_leaks == 0, f"FATAL: Unverified Gemini 3.7 leak detected ({bad_g37_leaks})"
 
-    df_dedup["id"] = [f"clean_pool_v2_{i:07d}" for i in range(len(df_dedup))]
+    df_dedup["id"] = [f"{id_prefix}{i:07d}" for i in range(len(df_dedup))]
     output_cols = [
         "id",
         "text",
@@ -521,15 +575,15 @@ def build_clean_master_pool_v2(
     ]
     df_final = df_dedup[output_cols].copy()
 
-    out_path = data_dir / "clean_master_pool_v2.parquet"
+    out_path = data_dir / output_filename
     df_final.to_parquet(out_path, index=False)
     print(f"\nSaved purified pool: {len(df_final):,} rows -> {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)")
-    print("Per-class counts in clean_master_pool_v2:")
+    print(f"Per-class counts in {output_filename}:")
     print(df_final["model"].value_counts().reindex(LABELS).fillna(0).astype(int).to_string())
 
-    out_targets_pq = data_dir / f"prompt_canon_gap_targets_{n_gap_panels}.parquet"
-    out_targets_csv = data_dir / f"prompt_canon_gap_targets_{n_gap_panels}.csv"
-    out_slots_csv = data_dir / f"prompt_canon_gap_slots_{n_gap_panels}.csv"
+    out_targets_pq = data_dir / f"{gap_prefix}_targets_{n_gap_panels}.parquet"
+    out_targets_csv = data_dir / f"{gap_prefix}_targets_{n_gap_panels}.csv"
+    out_slots_csv = data_dir / f"{gap_prefix}_slots_{n_gap_panels}.csv"
     df_top, df_slots = build_prompt_canon_gap_targets(
         df_pool=df_final,
         prompts_parquet=crt_dir / "prompts.parquet",
@@ -550,24 +604,83 @@ def build_clean_master_pool_v2(
     return df_final, df_top, df_slots
 
 
+def build_clean_master_pool_v2(
+    data_dir: Path = Path("local_data"),
+    min_fidelity: float = 0.70,
+    min_words: int = 36,
+    max_words: int = 275,
+    include_legacy_pools: bool = False,
+    n_gap_panels: int = 3000,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Builds `clean_master_pool_v2.parquet` and prioritized `prompt_canon` gap targets."""
+    return _build_clean_master_pool(
+        data_dir=data_dir,
+        min_fidelity=min_fidelity,
+        min_words=min_words,
+        max_words=max_words,
+        include_legacy_pools=include_legacy_pools,
+        n_gap_panels=n_gap_panels,
+        rescue_kimi_high_reasoning=False,
+        output_filename="clean_master_pool_v2.parquet",
+        id_prefix="clean_pool_v2_",
+        gap_prefix="prompt_canon_gap",
+    )
+
+
+def build_clean_master_pool_v3(
+    data_dir: Path = Path("local_data"),
+    min_fidelity: float = 0.65,
+    min_words: int = 36,
+    max_words: int = 275,
+    include_legacy_pools: bool = False,
+    n_gap_panels: int = 3000,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Builds `clean_master_pool_v3.parquet` (min_fidelity=0.65 + kimi-k3 `gen_reasoning=='high'` rescue)."""
+    return _build_clean_master_pool(
+        data_dir=data_dir,
+        min_fidelity=min_fidelity,
+        min_words=min_words,
+        max_words=max_words,
+        include_legacy_pools=include_legacy_pools,
+        n_gap_panels=n_gap_panels,
+        rescue_kimi_high_reasoning=True,
+        output_filename="clean_master_pool_v3.parquet",
+        id_prefix="clean_pool_v3_",
+        gap_prefix="prompt_canon_gap_v3",
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Build purified clean_master_pool_v2.parquet and prompt_canon gap targets.")
+    parser = argparse.ArgumentParser(description="Build purified clean_master_pool (v2 or v3) and prompt_canon gap targets.")
     parser.add_argument("--data-dir", type=Path, default=Path("local_data"))
-    parser.add_argument("--min-fidelity", type=float, default=0.70)
+    parser.add_argument("--pool-version", choices=["v2", "v3"], default="v2")
+    parser.add_argument("--min-fidelity", type=float, default=None)
     parser.add_argument("--min-words", type=int, default=36)
     parser.add_argument("--max-words", type=int, default=275)
     parser.add_argument("--include-legacy-pools", action="store_true")
     parser.add_argument("--gap-panels", type=int, default=3000)
     args = parser.parse_args(argv)
 
-    build_clean_master_pool_v2(
-        data_dir=args.data_dir,
-        min_fidelity=args.min_fidelity,
-        min_words=args.min_words,
-        max_words=args.max_words,
-        include_legacy_pools=args.include_legacy_pools,
-        n_gap_panels=args.gap_panels,
-    )
+    if args.pool_version == "v3":
+        min_fid = 0.65 if args.min_fidelity is None else args.min_fidelity
+        build_clean_master_pool_v3(
+            data_dir=args.data_dir,
+            min_fidelity=min_fid,
+            min_words=args.min_words,
+            max_words=args.max_words,
+            include_legacy_pools=args.include_legacy_pools,
+            n_gap_panels=args.gap_panels,
+        )
+    else:
+        min_fid = 0.70 if args.min_fidelity is None else args.min_fidelity
+        build_clean_master_pool_v2(
+            data_dir=args.data_dir,
+            min_fidelity=min_fid,
+            min_words=args.min_words,
+            max_words=args.max_words,
+            include_legacy_pools=args.include_legacy_pools,
+            n_gap_panels=args.gap_panels,
+        )
 
 
 if __name__ == "__main__":

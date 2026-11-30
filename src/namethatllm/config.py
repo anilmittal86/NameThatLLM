@@ -101,6 +101,7 @@ def resolve_dataset_paths(input_dir: Optional[Path] = None) -> Tuple[Path, Path,
             input_dir = Path('.')
 
     candidates = [
+        input_dir,
         input_dir / 'competitions' / 'name-that-llm',
         input_dir / 'name-that-llm',
         Path('local_data'),
@@ -129,7 +130,7 @@ def resolve_all_pool_files(input_dir: Optional[Path] = None) -> List[Path]:
     if input_dir is None:
         input_dir = Path('/kaggle/input') if Path('/kaggle/input').exists() else Path('.')
     pool_files: List[Path] = []
-    pool_patterns = ['clean_master_pool_v2.parquet', 'clean_master_pool.parquet', 'ntl_clean_master_pool.parquet', 'nlm_pool_v5.parquet', 'pool_v4.parquet', 'nlm_matched_clean.parquet', 'nlm_pool_v2.parquet']
+    pool_patterns = ['clean_master_pool_v3.parquet', 'clean_master_pool_v2.parquet', 'clean_master_pool.parquet', 'ntl_clean_master_pool.parquet', 'nlm_pool_v5.parquet', 'pool_v4.parquet', 'nlm_matched_clean.parquet', 'nlm_pool_v2.parquet']
     for pat in pool_patterns:
         for p in input_dir.rglob(pat):
             if p not in pool_files:
