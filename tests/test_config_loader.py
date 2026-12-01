@@ -159,6 +159,36 @@ def test_apply_dot_overrides_parsing_and_validation_errors(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="hardware.timeout_sec"):
         validate_training_config({"hardware": {"gpu": "H100", "timeout_sec": 0}})
 
+    # Hardware propagation overrides & dots inside ATOMIC_REPLACE_KEYS (e.g. gpt-5.5)
+    qwen_p = WORKSPACE_DIR / "configs" / "train_qwen.json"
+    kg_flip = load_training_config(qwen_p, profile="kaggle_36k", overrides=["hardware.gradient_checkpointing=false"])
+    assert kg_flip["gradient_checkpointing"] is False
+
+    m_override = load_training_config(
+        qwen_p,
+        profile="modal_160k",
+        overrides=["gradient_checkpointing=true", "hardware.bf16=false", "hardware.num_workers=4"],
+    )
+    assert m_override["gradient_checkpointing"] is True
+    assert m_override["bf16"] is False
+    assert m_override["stage1"]["num_workers"] == 4
+
+    m_auto = load_training_config(
+        qwen_p,
+        profile="modal_160k",
+        overrides=["hardware.bf16=auto", "hardware.num_workers=4", "stage1.num_workers=0"],
+    )
+    assert "bf16" not in m_auto
+    assert m_auto["stage1"]["num_workers"] == 0
+
+    cls_dot = apply_dot_overrides(
+        {"stage1": {"class_quotas": {"gpt-5.5": 8500}, "class_weights": {}}},
+        ["stage1.class_quotas.gpt-5.5=5000", "stage1.class_weights.gpt-5.6-sol=1.15"],
+    )
+    assert cls_dot["stage1"]["class_quotas"]["gpt-5.5"] == 5000
+    assert "gpt-5" not in cls_dot["stage1"]["class_quotas"]
+    assert cls_dot["stage1"]["class_weights"]["gpt-5.6-sol"] == 1.15
+
 
 def test_extract_modal_hardware_options_and_cli_precedence() -> None:
     """Hardware block maps to Modal with_options keys, omits unset fields, and CLI --gpu takes precedence."""
@@ -282,6 +312,15 @@ def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides() -> 
     import modal_trainer
     import namethatllm.trainer as trainer_mod
 
+    from namethatllm.training.config_loader import serialize_resolved_config
+
+    expected_resolved = serialize_resolved_config(
+        load_training_config(
+            WORKSPACE_DIR / "configs" / "train_qwen.json",
+            profile="modal_test",
+            overrides=["stage1.lr_lora=6e-5"],
+        )
+    )
     with patch.object(modal_trainer, "train_cloud_worker") as mock_worker, patch.object(
         modal_trainer, "download_run_reports", return_value=Path("local_reports/test")
     ):
@@ -304,7 +343,33 @@ def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides() -> 
             config_path="configs/train_qwen.json",
             profile="modal_test",
             overrides=["stage1.lr_lora=6e-5"],
+            resolved_cfg=expected_resolved,
             requested_gpu="A100-80GB",
+        )
+
+    # Also verify lr-sweep forwards resolved_cfg and requested_gpu
+    with patch.object(modal_trainer, "lr_sweep_worker") as mock_sweep:
+        mock_sweep_bound = mock_sweep.with_options.return_value
+        mock_sweep_bound.remote.return_value = {"trials": []}
+        modal_trainer._dispatch_modal_command(
+            cmd="lr-sweep",
+            config="configs/train_qwen.json",
+            backbone="Qwen/Qwen2.5-0.5B",
+            eval_data="",
+            save_preds="",
+            family="glm",
+            samples_per_class=0,
+            gpu=None,
+            profile="modal_test",
+            override=["stage1.lr_lora=6e-5"],
+        )
+        mock_sweep.with_options.assert_called_once_with(gpu="H100", timeout=3600)
+        mock_sweep_bound.remote.assert_called_once_with(
+            config_path="configs/train_qwen.json",
+            profile="modal_test",
+            overrides=["stage1.lr_lora=6e-5"],
+            resolved_cfg=expected_resolved,
+            requested_gpu="H100",
         )
 
     # Verify unified worker does NOT force bf16=True when hardware.bf16 == "auto" and propagates runtime flags
@@ -319,3 +384,61 @@ def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides() -> 
     assert captured_cfg["gradient_checkpointing"] is False
     assert captured_cfg["stage1"]["num_workers"] == 2
     assert captured_cfg["requested_gpu"] == "H100"
+
+
+def test_modal_sync_flags_resolved_cfg_and_disable_final_norm_ast() -> None:
+    """Verifies _sync_hardware_runtime_flags overwrite/bf16 preservation, resolved_cfg bypass, and _disable_final_norm calls."""
+    import ast
+    import modal_trainer
+    import namethatllm.trainer as trainer_mod
+
+    # (a) Overwrite stale gradient_checkpointing / num_workers while preserving explicit bf16=False when hardware.bf16 is unset
+    synced = modal_trainer._sync_hardware_runtime_flags({
+        "gradient_checkpointing": True,
+        "stage1": {"num_workers": 0},
+        "bf16": False,
+        "hardware": {"gradient_checkpointing": False, "num_workers": 4, "gpu": "L40S"},
+    })
+    assert synced["gradient_checkpointing"] is False
+    assert synced["stage1"]["num_workers"] == 4
+    assert synced["bf16"] is False
+    assert synced["requested_gpu"] == "L40S"
+
+    synced_auto = modal_trainer._sync_hardware_runtime_flags({"bf16": True, "hardware": {"bf16": "auto"}})
+    assert "bf16" not in synced_auto
+
+    # (b) _run_training_job with resolved_cfg skips disk config lookup
+    captured_remote: dict = {}
+    in_mem_cfg = load_training_config(WORKSPACE_DIR / "configs" / "train_qwen.json", profile="modal_160k")
+    in_mem_cfg["name"] = "in_memory_hotfix_cfg"
+    with (
+        patch.object(trainer_mod, "run_training_pipeline", side_effect=lambda c, step_callback=None: captured_remote.update(c) or Path("/tmp/out")),
+        patch.object(modal_trainer, "checkpoints_volume"),
+    ):
+        modal_trainer._run_training_job(
+            config_path="configs/nonexistent_should_not_be_read.json",
+            requested_gpu="H100",
+            resolved_cfg=in_mem_cfg,
+        )
+    assert captured_remote["name"] == "in_memory_hotfix_cfg"
+    assert captured_remote["requested_gpu"] == "H100"
+
+    # (c) AST inspection confirms _disable_final_norm is invoked in all direct Qwen MultiLayerLoRAClassifier workers
+    tree = ast.parse((WORKSPACE_DIR / "scripts" / "modal_trainer.py").read_text(encoding="utf-8"))
+    fn_nodes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    expected_norm_calls = {
+        "eval_cloud_worker": ["base_model", "base_8b"],
+        "reexport_heads_worker": ["base_model"],
+        "train_family_gate_worker": ["base_model"],
+    }
+    for fn_name, expected_args in expected_norm_calls.items():
+        called_args = [
+            node.args[0].id
+            for node in ast.walk(fn_nodes[fn_name])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_disable_final_norm"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+        ]
+        assert called_args == expected_args, f"{fn_name} _disable_final_norm calls {called_args} != {expected_args}"

@@ -80,14 +80,20 @@ def apply_dot_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dic
             parsed = raw_val_s
 
         cursor = out
-        for part in parts[:-1]:
+        assigned = False
+        for idx, part in enumerate(parts[:-1]):
             existing = cursor.get(part)
             if existing is None:
                 cursor[part] = {}
             elif not isinstance(existing, dict):
                 raise ValueError(f"Cannot set override {raw_key!r}: {part!r} is not a mapping.")
             cursor = cursor[part]
-        cursor[parts[-1]] = parsed
+            if part in ATOMIC_REPLACE_KEYS:
+                cursor[".".join(parts[idx + 1 :])] = parsed
+                assigned = True
+                break
+        if not assigned:
+            cursor[parts[-1]] = parsed
     return out
 
 
@@ -132,6 +138,16 @@ def validate_training_config(cfg: dict[str, Any]) -> None:
                         raise ValueError(f"hardware.{num_key} sequence must have 2 positive numbers, got {val!r}")
                 elif isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
                     raise ValueError(f"hardware.{num_key} must be > 0 when set, got {val!r}")
+        if "num_workers" in hw and hw["num_workers"] is not None:
+            nw = hw["num_workers"]
+            if isinstance(nw, bool) or not isinstance(nw, int) or nw < 0:
+                raise ValueError(f"hardware.num_workers must be >= 0 int when set, got {nw!r}")
+        if "gradient_checkpointing" in hw and hw["gradient_checkpointing"] is not None:
+            if not isinstance(hw["gradient_checkpointing"], bool):
+                raise ValueError(f"hardware.gradient_checkpointing must be a bool, got {hw['gradient_checkpointing']!r}")
+        if "bf16" in hw and hw["bf16"] is not None:
+            if not isinstance(hw["bf16"], bool) and hw["bf16"] != "auto":
+                raise ValueError(f"hardware.bf16 must be bool or 'auto', got {hw['bf16']!r}")
 
 
 def _resolve_config_file(config_path: str | Path) -> Path:
@@ -181,10 +197,23 @@ def load_training_config(
             )
         cfg = copy.deepcopy(raw)
 
+    override_keys = {item.split("=", 1)[0].strip() for item in (overrides or []) if "=" in item}
     cfg = apply_dot_overrides(cfg, overrides)
     hw_post = cfg.get("hardware")
-    if isinstance(hw_post, dict) and hw_post.get("gradient_checkpointing") is not None:
-        cfg.setdefault("gradient_checkpointing", bool(hw_post["gradient_checkpointing"]))
+    if isinstance(hw_post, dict):
+        if hw_post.get("gradient_checkpointing") is not None and "gradient_checkpointing" not in override_keys:
+            cfg["gradient_checkpointing"] = bool(hw_post["gradient_checkpointing"])
+        if (
+            hw_post.get("num_workers") is not None
+            and isinstance(cfg.get("stage1"), dict)
+            and "stage1.num_workers" not in override_keys
+        ):
+            cfg["stage1"]["num_workers"] = int(hw_post["num_workers"])
+        if "bf16" not in override_keys and "bf16" in hw_post and hw_post["bf16"] is not None:
+            if isinstance(hw_post["bf16"], bool):
+                cfg["bf16"] = hw_post["bf16"]
+            elif hw_post["bf16"] == "auto":
+                cfg.pop("bf16", None)
     if validate:
         validate_training_config(cfg)
     return cfg

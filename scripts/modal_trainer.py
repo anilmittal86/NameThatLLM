@@ -21,7 +21,7 @@ src_dir = repo_root / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
-from namethatllm.training.config_loader import extract_modal_hardware_options, load_training_config
+from namethatllm.training.config_loader import extract_modal_hardware_options, load_training_config, serialize_resolved_config
 
 try:
     import modal
@@ -120,15 +120,15 @@ def _sync_hardware_runtime_flags(cfg: dict[str, Any], requested_gpu: str | None 
     if not isinstance(hw, dict):
         hw = {}
     if hw.get("gradient_checkpointing") is not None:
-        cfg.setdefault("gradient_checkpointing", bool(hw["gradient_checkpointing"]))
+        cfg["gradient_checkpointing"] = bool(hw["gradient_checkpointing"])
     if hw.get("num_workers") is not None:
         cfg.setdefault("stage1", {})
-        cfg["stage1"].setdefault("num_workers", int(hw["num_workers"]))
+        cfg["stage1"]["num_workers"] = int(hw["num_workers"])
 
     hw_bf16 = hw.get("bf16")
     if isinstance(hw_bf16, bool):
         cfg["bf16"] = hw_bf16
-    else:
+    elif hw_bf16 == "auto":
         cfg.pop("bf16", None)
 
     req_gpu = requested_gpu if (requested_gpu is not None and str(requested_gpu).strip()) else hw.get("gpu")
@@ -143,11 +143,15 @@ def _run_training_job(
     profile: str | None = None,
     overrides: list[str] | None = None,
     requested_gpu: str | None = None,
+    resolved_cfg: dict[str, Any] | None = None,
 ) -> str:
     """Shared execution helper for unified Modal training worker."""
     from namethatllm.trainer import run_training_pipeline
 
-    cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
+    if resolved_cfg is not None:
+        cfg = copy.deepcopy(resolved_cfg)
+    else:
+        cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
     if config_overrides:
         cfg.update(config_overrides)
 
@@ -514,6 +518,7 @@ if modal is not None:
         profile: str | None = None,
         overrides: list[str] | None = None,
         requested_gpu: str | None = None,
+        resolved_cfg: dict[str, Any] | None = None,
     ) -> str:
         """Executes full Two-Stage training pipeline on Modal GPU configured via hardware.with_options()."""
         return _run_training_job(
@@ -522,6 +527,7 @@ if modal is not None:
             profile=profile,
             overrides=overrides,
             requested_gpu=requested_gpu,
+            resolved_cfg=resolved_cfg,
         )
 
     @app.function(
@@ -537,6 +543,8 @@ if modal is not None:
         config_path: str = "configs/train_qwen.json",
         profile: str | None = None,
         overrides: list[str] | None = None,
+        requested_gpu: str | None = None,
+        resolved_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Runs 3 sequential Stage-1 LR micro-sweep trials on one H100 container and summarizes results."""
         import gc
@@ -544,7 +552,10 @@ if modal is not None:
         from namethatllm.config import LABELS
         from namethatllm.trainer import run_training_pipeline
 
-        base_cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
+        if resolved_cfg is not None:
+            base_cfg = copy.deepcopy(resolved_cfg)
+        else:
+            base_cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
         sweep_root = Path("/checkpoints/lr_sweep_runs")
         sweep_root.mkdir(parents=True, exist_ok=True)
         reports_root = sweep_root / "reports"
@@ -562,7 +573,7 @@ if modal is not None:
             t_cfg["input_dir"] = "/datasets"
             t_out = sweep_root / t_name
             t_cfg["output_dir"] = str(t_out)
-            _sync_hardware_runtime_flags(t_cfg)
+            _sync_hardware_runtime_flags(t_cfg, requested_gpu=requested_gpu)
             t_cfg["eval_benchmark"] = True
             s1 = dict(t_cfg.get("stage1", {}))
             s1.update({
@@ -674,7 +685,13 @@ if modal is not None:
         from transformers import AutoConfig, AutoTokenizer, AutoModel
         from safetensors import safe_open
         from namethatllm.config import LABELS
-        from namethatllm.trainer import MultiLayerLoRAClassifier, collate_text_batch, TextSequenceDataset, compute_grouped_inference_logits
+        from namethatllm.trainer import (
+            MultiLayerLoRAClassifier,
+            _disable_final_norm,
+            collate_text_batch,
+            TextSequenceDataset,
+            compute_grouped_inference_logits,
+        )
         from torch.utils.data import DataLoader
         from sklearn.metrics import balanced_accuracy_score
 
@@ -714,6 +731,7 @@ if modal is not None:
             trust_remote_code=True,
             attn_implementation="flash_attention_2",
         ).to(device)
+        _disable_final_norm(base_model)
 
         adapter_dir = ckpt / "adapter"
         if adapter_dir.exists():
@@ -1073,6 +1091,7 @@ if modal is not None:
                     trust_remote_code=True,
                     attn_implementation="flash_attention_2",
                 ).to(device)
+                _disable_final_norm(base_8b)
 
                 peft_8b = PeftModel.from_pretrained(base_8b, str(claude_adapter_dir))
                 model_8b = MultiLayerLoRAClassifier(
@@ -1185,6 +1204,7 @@ if modal is not None:
         from namethatllm.config import LABELS, LAB2I
         from namethatllm.trainer import (
             MultiLayerLoRAClassifier,
+            _disable_final_norm,
             collate_text_batch,
             TextSequenceDataset,
             fit_ridge_heads,
@@ -1228,6 +1248,7 @@ if modal is not None:
             trust_remote_code=True,
             attn_implementation="flash_attention_2",
         ).to(device)
+        _disable_final_norm(base_model)
 
         adapter_dir = ckpt / "adapter"
         print(f"[Modal Re-Export] Loading LoRA adapter from {adapter_dir}...")
@@ -1505,7 +1526,7 @@ if modal is not None:
         from transformers import AutoConfig, AutoTokenizer, AutoModel
         from safetensors import safe_open
         from namethatllm.config import FAMILIES, LABELS
-        from namethatllm.trainer import MultiLayerLoRAClassifier
+        from namethatllm.trainer import MultiLayerLoRAClassifier, _disable_final_norm
 
         target_family = target_family.lower()
         assert target_family in FAMILIES, f"Unknown family {target_family}. Must be one of {list(FAMILIES.keys())}"
@@ -1557,6 +1578,7 @@ if modal is not None:
             trust_remote_code=True,
             attn_implementation="flash_attention_2",
         ).to(device)
+        _disable_final_norm(base_model)
 
         adapter_dir = ckpt / "adapter"
         if adapter_dir.exists() and (adapter_dir / "adapter_config.json").exists():
@@ -1896,11 +1918,15 @@ if modal is not None:
             hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=gpu)
             print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
             bound_sweep = lr_sweep_worker.with_options(**hw_opts) if hw_opts else lr_sweep_worker
-            payload = bound_sweep.remote(
-                config_path=config,
-                profile=profile,
-                overrides=ovr_list,
-            )
+            sweep_kwargs: dict[str, Any] = {
+                "config_path": config,
+                "profile": profile,
+                "overrides": ovr_list,
+                "resolved_cfg": serialize_resolved_config(local_cfg),
+            }
+            if hw_opts.get("gpu"):
+                sweep_kwargs["requested_gpu"] = hw_opts["gpu"]
+            payload = bound_sweep.remote(**sweep_kwargs)
             print(f"[Modal Launcher] LR Sweep finished ({len(payload.get('trials', []))} trials).")
             try:
                 ts = time.strftime("%Y%m%d_%H%M%S")
@@ -1924,8 +1950,9 @@ if modal is not None:
                 "config_path": config,
                 "profile": profile,
                 "overrides": ovr_list,
+                "resolved_cfg": serialize_resolved_config(local_cfg),
             }
-            if gpu is not None and hw_opts.get("gpu"):
+            if hw_opts.get("gpu"):
                 call_kwargs["requested_gpu"] = hw_opts["gpu"]
             remote_out = str(bound_worker.remote(**call_kwargs))
             print(f"[Modal Launcher] Cloud training finished: {remote_out}")
@@ -2005,8 +2032,9 @@ if __name__ == "__main__":
             "config_path": args.config,
             "profile": args.profile,
             "overrides": args.override,
+            "resolved_cfg": serialize_resolved_config(local_cfg),
         }
-        if args.gpu is not None and hw_opts.get("gpu"):
+        if hw_opts.get("gpu"):
             spawn_kwargs["requested_gpu"] = hw_opts["gpu"]
         call = bound_worker.spawn(**spawn_kwargs)
         print(f"[Modal] Spawned detached training task on {hw_opts.get('gpu', 'default')} GPU! Call ID: {call.object_id}")

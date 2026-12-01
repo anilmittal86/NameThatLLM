@@ -373,13 +373,16 @@ def test_modal_test_config_and_sync_helper(tmp_path: Path) -> None:
     assert cfg["name"] == "qwen3_14b_v2_modal_test"
     assert cfg["backbone_family"] == "qwen"
     assert cfg["output_dir"] == "export_inhouse_qwen3_14b_v2_test"
+    assert cfg["gradient_checkpointing"] is False
     s1 = cfg["stage1"]
     assert (s1["batch_size"], s1["gradient_accumulation_steps"], s1["eval_batch_size"]) == (16, 2, 16)
+    assert (s1["lr_lora"], s1["lr_head"], s1["lora_plus_ratio"]) == (8.0e-5, 2.0e-4, 2.0)
     assert s1["max_samples"] == 5400
     assert s1["eval_steps"] == 55 and s1["warmup_steps"] == 25 and s1["save_steps"] == 100
     assert set(s1["class_quotas"].keys()) == set(LABELS)
     assert all(v == 300 for v in s1["class_quotas"].values())
-    assert (cfg["stage2"]["epochs"], cfg["stage2"]["batch_size"], cfg["stage2"]["gradient_accumulation_steps"]) == (1, 2, 2)
+    assert (cfg["stage2"]["epochs"], cfg["stage2"]["batch_size"], cfg["stage2"]["gradient_accumulation_steps"]) == (1, 9, 2)
+    assert cfg["stage2"]["lora_plus_ratio"] == 2.0
 
     class _MockVol:
         def __init__(self) -> None:
@@ -1037,6 +1040,133 @@ def test_modal_full_160k_v2_config_contract() -> None:
     assert s1["class_weights"] == {}
     s2 = cfg["stage2"]
     assert (s2["batch_size"], s2["gradient_accumulation_steps"], s2["epochs"], s2["swa"]) == (9, 2, 2, True)
+
+
+def test_stage1_only_skips_stage2_reuses_s1_end_full_and_disables_persistent_workers(tmp_path: Path, monkeypatch) -> None:
+    """When stage2.enabled=False: skips _run_stage2 (even without train.csv), reuses S1_End_Full, and disables persistent_workers on 1 epoch."""
+    from transformers import PretrainedConfig
+    from namethatllm.trainer import run_training_pipeline
+    from namethatllm.training import engine as eng_mod
+
+    inp = tmp_path / "input_s1_only"
+    inp.mkdir()
+    pd.DataFrame(
+        [{"text": f"Pool row {r} by {m} valid sequence payload.", "model": m, "match_weight": 1.0, "priority": 1} for r in range(3) for m in LABELS]
+    ).to_parquet(inp / "clean_master_pool_v2.parquet", index=False)
+    pd.DataFrame(
+        [{"model": m, "text": f"Bench clean sample {r} by {m} payload."} for r in range(2) for m in LABELS]
+    ).to_parquet(inp / "clean_benchmark_1800_rows.parquet", index=False)
+
+    s2_calls: list[int] = []
+    monkeypatch.setattr(eng_mod, "_run_stage2", lambda *a, **kw: s2_calls.append(1))
+
+    eval_tags: list[str] = []
+    orig_eval = eng_mod._evaluate_bench_checkpoint
+
+    def _spy_eval(*args, **kwargs):
+        eval_tags.append(str(kwargs.get("tag", "")))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(eng_mod, "_evaluate_bench_checkpoint", _spy_eval)
+
+    dl_records: list[dict] = []
+    orig_dl = eng_mod.DataLoader
+
+    def _spy_dl(ds, *args, **kwargs):
+        if "num_workers" in kwargs:
+            dl_records.append({
+                "num_workers": kwargs.get("num_workers"),
+                "persistent_workers": kwargs.get("persistent_workers", False),
+            })
+            # Avoid Windows multiprocessing spawn overhead on local mock classes while inspecting flags
+            kwargs["num_workers"] = 0
+            kwargs.pop("persistent_workers", None)
+            kwargs.pop("prefetch_factor", None)
+        return orig_dl(ds, *args, **kwargs)
+
+    monkeypatch.setattr(eng_mod, "DataLoader", _spy_dl)
+
+    class _MinLayer(nn.Module):
+        def __init__(self, h: int = 16) -> None:
+            super().__init__()
+            self.lin = nn.Linear(h, h)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.1 * self.lin(x)
+
+    class _MinBB(nn.Module):
+        def __init__(self, h: int = 16, n_l: int = 2) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(128, h)
+            self.layers = nn.ModuleList([_MinLayer(h) for _ in range(n_l)])
+            self.config = PretrainedConfig(hidden_size=h, num_hidden_layers=n_l, vocab_size=128)
+
+        def forward(self, input_ids, **kwargs):
+            h = self.embed(input_ids.clamp(0, 127))
+            hs = [h]
+            for l in self.layers:
+                h = l(h)
+                hs.append(h)
+            return SimpleNamespace(last_hidden_state=h, hidden_states=tuple(hs))
+
+    class _MinTok:
+        pad_token_id, eos_token_id = 0, 2
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [ord(c) % 60 + 5 for c in str(text)[:16]]}
+
+        def __len__(self) -> int:
+            return 128
+
+    out_dir = tmp_path / "out_s1_only"
+    run_training_pipeline({
+        "backbone_family": "qwen",
+        "backbone": "mock-qwen",
+        "name": "s1_only_smoke",
+        "fresh_init": True,
+        "eval_benchmark": True,
+        "input_dir": str(inp),
+        "output_dir": str(out_dir),
+        "layers": [1, 2],
+        "keep_layers": 2,
+        "max_len": 20,
+        "lora_r": 4,
+        "lora_alpha": 8,
+        "lora_target_modules": ["lin"],
+        "gradient_checkpointing": False,
+        "smoke": True,
+        "mock_tokenizer": _MinTok(),
+        "mock_backbone": _MinBB(),
+        "stage1": {
+            "enabled": True,
+            "epochs": 1,
+            "num_workers": 2,
+            "batch_size": 9,
+            "gradient_accumulation_steps": 1,
+            "eval_batch_size": 9,
+            "eval_subset_size": 18,
+            "eval_steps": 0,
+            "save_steps": 0,
+            "class_quotas": {m: 2 for m in LABELS},
+        },
+        "stage2": {"enabled": False, "check_overfitting": False},
+    })
+
+    assert s2_calls == []
+    assert "S1_End_Full" in eval_tags
+    assert "S2_Final_Plain" not in eval_tags
+    assert any(r["num_workers"] == 2 and r["persistent_workers"] is False for r in dl_records)
+    assert (out_dir / "benchmark_1800_eval.json").is_file()
+    rep_dir = out_dir / "reports"
+    for fname in (
+        "01_data_audit_report.md",
+        "02_model_report.md",
+        "03_evaluations_report.md",
+        "report_summary.json",
+        "resolved_config.json",
+    ):
+        assert (rep_dir / fname).is_file()
+    assert len(list((rep_dir / "charts").glob("*.png"))) >= 10
 
 
 

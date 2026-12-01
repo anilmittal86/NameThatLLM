@@ -682,7 +682,8 @@ def _run_stage1(
             "pin_memory": dl_pin,
         }
         if dl_workers > 0:
-            dl_kwargs["persistent_workers"] = True
+            if epochs1 > 1:
+                dl_kwargs["persistent_workers"] = True
             dl_kwargs["prefetch_factor"] = 2
         loader1 = DataLoader(ds_ep, **dl_kwargs)
         n_batches1 = len(loader1)
@@ -874,7 +875,9 @@ def _run_stage1(
     _save_step_telemetry(step_telemetry, out_dir)
     if bench_bundle is not None:
         full_texts, full_y, _, sub_y, sub_idx_arr = bench_bundle
-        _, full_lg = _evaluate_bench_checkpoint(
+        capture_s1_eval = not bool(train_cfg.get("stage2", {}).get("enabled", True))
+        s1_end_extras: dict[str, Any] | None = {} if capture_s1_eval else None
+        s1_end_m, full_lg = _evaluate_bench_checkpoint(
             model=model,
             tok=tok,
             texts=full_texts,
@@ -888,11 +891,15 @@ def _run_stage1(
             cls_id=tok_spec.cls_id,
             pad_id=tok_spec.pad_id,
             batch_size=bench_eval_bs,
+            blend_centered=0.0,
             out_dir=out_dir,
             history=milestone_history,
+            eval_extras_out=s1_end_extras,
             samples_seen=s1_samples_seen,
             elapsed_sec=float(time.time() - s1_start),
         )
+        if capture_s1_eval and run_context is not None:
+            run_context["s1_end_eval"] = (s1_end_m, s1_end_extras or {})
         sub_idx_arr = np.asarray(sub_idx_arr, dtype=np.int64)
         end_sub_bacc = float(balanced_accuracy_score(sub_y, full_lg[sub_idx_arr].argmax(axis=1)))
         if milestone_history and milestone_history[-1].get("tag") == "S1_End_Full":
@@ -910,6 +917,7 @@ def _run_stage1(
                 for n, p in model.named_parameters():
                     if n in best_s1_state:
                         p.data.copy_(best_s1_state[n].to(p.device, dtype=p.dtype))
+            s1_restored_extras: dict[str, Any] | None = {} if capture_s1_eval else None
             restored_m, restored_lg = _evaluate_bench_checkpoint(
                 model=model,
                 tok=tok,
@@ -924,11 +932,15 @@ def _run_stage1(
                 cls_id=tok_spec.cls_id,
                 pad_id=tok_spec.pad_id,
                 batch_size=bench_eval_bs,
+                blend_centered=0.0,
                 out_dir=out_dir,
                 history=None,
+                eval_extras_out=s1_restored_extras,
                 samples_seen=s1_samples_seen,
                 elapsed_sec=float(time.time() - s1_start),
             )
+            if capture_s1_eval and run_context is not None:
+                run_context["s1_end_eval"] = (restored_m, s1_restored_extras or {})
             restored_sub_bacc = float(balanced_accuracy_score(sub_y, restored_lg[sub_idx_arr].argmax(axis=1)))
             if milestone_history and milestone_history[-1].get("tag") == "S1_End_Full":
                 milestone_history[-1].update({
@@ -994,6 +1006,7 @@ def _run_stage2(
     supcon_weight: float,
     step_callback: Any | None = None,
     run_context: dict[str, Any] | None = None,
+    bench_eval_bs: int = 8,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Executes Stage 2 prompt-grouped contrastive fine-tuning, SWA averaging, and OOF/Ridge calibration."""
     if bool(stage2_cfg.get("freeze_backbone", False)):
@@ -1226,7 +1239,8 @@ def _run_stage2(
 
     print("[Trainer] Extracting Stage 2 embeddings for calibration & 5-Stage OOF Cross-Validation...")
     model.eval()
-    loader_eval = DataLoader(ds2, batch_size=adapter.stage2_eval_batch_size(), shuffle=False, collate_fn=collate_fn)
+    s2_eval_bs = int(stage2_cfg.get("eval_batch_size", max(adapter.stage2_eval_batch_size(), bench_eval_bs)))
+    loader_eval = DataLoader(ds2, batch_size=s2_eval_bs, shuffle=False, collate_fn=collate_fn)
     Z_list = []
     with torch.no_grad():
         with torch.amp.autocast("cuda", enabled=torch.cuda.is_available(), dtype=precision.compute_dtype):
@@ -1575,30 +1589,37 @@ def run_training_pipeline(
         )
 
     stage2_cfg = train_cfg.get("stage2", {})
-    Z_train, oof_report = _run_stage2(
-        model=model,
-        tok=tok,
-        tok_spec=tok_spec,
-        adapter=adapter,
-        precision=precision,
-        device=device,
-        train_cfg=train_cfg,
-        stage2_cfg=stage2_cfg,
-        train_path=train_path,
-        out_dir=out_dir,
-        bench_bundle=bench_bundle,
-        active_labels=active_labels,
-        sub_lab2i=sub_lab2i,
-        layers=layers,
-        keep_layers=keep_layers,
-        backbone_name=backbone_name,
-        target_family=target_family,
-        is_specialist=is_specialist,
-        family_margin=family_margin,
-        supcon_weight=supcon_weight,
-        step_callback=step_callback,
-        run_context=run_context,
-    )
+    stage2_enabled = bool(stage2_cfg.get("enabled", True))
+    if stage2_enabled:
+        Z_train, oof_report = _run_stage2(
+            model=model,
+            tok=tok,
+            tok_spec=tok_spec,
+            adapter=adapter,
+            precision=precision,
+            device=device,
+            train_cfg=train_cfg,
+            stage2_cfg=stage2_cfg,
+            train_path=train_path,
+            out_dir=out_dir,
+            bench_bundle=bench_bundle,
+            active_labels=active_labels,
+            sub_lab2i=sub_lab2i,
+            layers=layers,
+            keep_layers=keep_layers,
+            backbone_name=backbone_name,
+            target_family=target_family,
+            is_specialist=is_specialist,
+            family_margin=family_margin,
+            supcon_weight=supcon_weight,
+            step_callback=step_callback,
+            run_context=run_context,
+            bench_eval_bs=bench_eval_bs,
+        )
+    else:
+        print("[Trainer] Stage 2 disabled (`stage2.enabled=false`); skipping Stage 2 fine-tuning and OOF/Ridge post-processing.")
+        Z_train = np.empty((0, model.total_dim), dtype=np.float32)
+        oof_report = {}
 
     weight_audit: dict[str, Any] | None = None
     if not is_specialist:
@@ -1784,29 +1805,36 @@ def run_training_pipeline(
         if bench_bundle is not None:
             try:
                 full_texts, full_y, _, _, _ = bench_bundle
-                bench_extras: dict[str, Any] = {}
-                m_plain, _ = _evaluate_bench_checkpoint(
-                    model=model,
-                    tok=tok,
-                    texts=full_texts,
-                    y_true=full_y,
-                    max_len=tok_spec.max_len,
-                    device=device,
-                    compute_dtype=precision.compute_dtype,
-                    drop_first_token=tok_spec.drop_first_token,
-                    tag="S2_Final_Plain",
-                    end_id=tok_spec.end_id,
-                    cls_id=tok_spec.cls_id,
-                    pad_id=tok_spec.pad_id,
-                    batch_size=bench_eval_bs,
-                    blend_centered=0.0,
-                    out_dir=out_dir,
-                    history=milestone_history,
-                    eval_extras_out=bench_extras,
-                    samples_seen=int(run_context.get("s1_samples_seen", 0)),
-                    elapsed_sec=float(time.time() - pipeline_start),
-                )
-                print_prediction_table(m_plain, header="FINAL STAGE 2 BENCH-1800 (PLAIN HEAD)")
+                s1_cached = run_context.get("s1_end_eval") if not stage2_enabled else None
+                if s1_cached is not None:
+                    m_plain, s1_cached_extras = s1_cached
+                    bench_extras = dict(s1_cached_extras)
+                    header_tag = "FINAL STAGE 1 BENCH-1800 (PLAIN HEAD)"
+                else:
+                    bench_extras = {}
+                    m_plain, _ = _evaluate_bench_checkpoint(
+                        model=model,
+                        tok=tok,
+                        texts=full_texts,
+                        y_true=full_y,
+                        max_len=tok_spec.max_len,
+                        device=device,
+                        compute_dtype=precision.compute_dtype,
+                        drop_first_token=tok_spec.drop_first_token,
+                        tag="S2_Final_Plain" if stage2_enabled else "Final_Plain_Eval",
+                        end_id=tok_spec.end_id,
+                        cls_id=tok_spec.cls_id,
+                        pad_id=tok_spec.pad_id,
+                        batch_size=bench_eval_bs,
+                        blend_centered=0.0,
+                        out_dir=out_dir,
+                        history=milestone_history,
+                        eval_extras_out=bench_extras,
+                        samples_seen=int(run_context.get("s1_samples_seen", 0)),
+                        elapsed_sec=float(time.time() - pipeline_start),
+                    )
+                    header_tag = "FINAL STAGE 2 BENCH-1800 (PLAIN HEAD)"
+                print_prediction_table(m_plain, header=header_tag)
                 m_sk = bench_extras.get("plain_sinkhorn", {})
                 m_bl = bench_extras.get("blend_global_approx", {})
                 m_bsk = bench_extras.get("blend_global_approx_sinkhorn", {})
