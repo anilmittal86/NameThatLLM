@@ -4,7 +4,12 @@
   "description": "High-Sample (34,000 Gemini + 3,400 Distractor) DeBERTa-v3-Large Suite: EXP-06a (Frozen Public DeBERTa + Head), EXP-06b (Fine-Tuned DeBERTa Direct), EXP-06c (Fine-Tuned DeBERTa Feature Extraction + Full OOF Fisher/MLP/Ridge Sweep)",
   "pipeline_mode": "deberta_specialist_suite",
   "backbone": "microsoft/deberta-v3-large",
+  "backbone_family": "deberta",
   "target_family": "gemini",
+  "hardware": {
+    "gpu": "A100-80GB",
+    "timeout_sec": 14400
+  },
   "keep_layers": 24,
   "layers": [3, 6, 9, 12, 15, 18, 21, 24],
   "max_len": 446,

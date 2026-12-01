@@ -335,9 +335,19 @@ def test_smoke_run_training_pipeline_writes_all_reports_and_charts(tmp_path: Pat
         "smoke": True,
         "mock_tokenizer": _SmokeTok(),
         "mock_backbone": _DummyBackbone(hidden_size=32, num_layers=8),
-        "stage1": {"enabled": True, "batch_size": 4, "gradient_accumulation_steps": 1, "epochs": 1, "eval_steps": 2, "eval_subset_size": 18, "save_steps": 4, "class_quotas": quotas},
-        "stage2": {"enabled": True, "batch_size": 4, "gradient_accumulation_steps": 1, "epochs": 1, "n_splits": 2, "swa": False},
+        "stage1": {"enabled": True, "batch_size": 4, "gradient_accumulation_steps": 1, "epochs": 1, "eval_steps": 2, "eval_subset_size": 18, "save_steps": 4, "logit_adjust_tau": 1.0, "class_quotas": quotas},
+        "stage2": {"enabled": True, "batch_size": 9, "gradient_accumulation_steps": 1, "epochs": 1, "n_splits": 2, "swa": False},
     })
+
+    # Verify both stage1_end archive and final checkpoints exist after Stage 2
+    s1_end_dir = out_dir / "stage1_end"
+    assert (s1_end_dir / "heads.safetensors").is_file() and (s1_end_dir / "heads.safetensors").stat().st_size > 0
+    assert (s1_end_dir / "meta.json").is_file()
+    assert (s1_end_dir / "adapter" / "adapter_config.json").is_file()
+    assert (s1_end_dir / "adapter" / "adapter_model.safetensors").is_file()
+    assert (out_dir / "heads.safetensors").is_file()
+    assert (out_dir / "adapter" / "adapter_model.safetensors").is_file()
+    assert (out_dir / "wPCA_bank.npz").is_file()
 
     # Verify JSON eval output remains compact and free of arrays
     bench_json = json.loads((out_dir / "benchmark_1800_eval.json").read_text(encoding="utf-8"))
@@ -350,13 +360,16 @@ def test_smoke_run_training_pipeline_writes_all_reports_and_charts(tmp_path: Pat
     for c in EXPECTED_CHARTS:
         assert (rep_dir / "charts" / c).exists() and (rep_dir / "charts" / c).stat().st_size > 0
 
+    assert "logit_adjust_tau=1.0" in (rep_dir / "02_model_report.md").read_text(encoding="utf-8")
+    assert "Stage 1 End vs. Stage 2 Final Delta" in (rep_dir / "03_evaluations_report.md").read_text(encoding="utf-8")
+
 
 def test_modal_test_config_and_sync_helper(tmp_path: Path) -> None:
-    """Validates training_lora_modal_test.json contract and local report downloader helper."""
+    """Validates train_qwen.json modal_test profile contract and local report downloader helper."""
     import modal_trainer
+    from namethatllm.training.config_loader import load_training_config
 
-    cfg_p = WORKSPACE_DIR / "configs" / "training_lora_modal_test.json"
-    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    cfg = load_training_config(WORKSPACE_DIR / "configs" / "train_qwen.json", profile="modal_test")
     assert cfg["name"] == "qwen3_14b_v2_modal_test"
     assert cfg["backbone_family"] == "qwen"
     assert cfg["output_dir"] == "export_inhouse_qwen3_14b_v2_test"
@@ -734,6 +747,298 @@ def test_audit_exported_checkpoint_peft_pass_fail_and_report_rendering(tmp_path:
     audit_zero = audit_exported_checkpoint(ckpt_dir, model, _TinyTok(), tok_spec, sample_texts, torch.device("cpu"), torch.float32)
     assert audit_zero["overall_status"] == "FAIL"
     assert audit_zero["checks"]["lora_activity"]["status"] == "FAIL"
+
+
+def test_claude_symmetric_sister_margins_and_logit_adjustment() -> None:
+    """Verifies symmetric Claude sister boosts and Menon et al. logit adjustment equivalence."""
+    from namethatllm.training.losses import _build_sister_mask, family_margin_cross_entropy
+
+    mask = _build_sister_mask(torch.device("cpu"), boosted=True)
+    assert abs(float(mask[10, 12].item()) - 1.75) < 1e-6
+    assert abs(float(mask[12, 10].item()) - 1.75) < 1e-6
+    assert abs(float(mask[12, 13].item()) - 1.65) < 1e-6
+    assert abs(float(mask[13, 12].item()) - 1.65) < 1e-6
+    assert abs(float(mask[10, 11].item()) - 1.35) < 1e-6
+    assert abs(float(mask[11, 10].item()) - 1.35) < 1e-6
+
+    torch.manual_seed(9)
+    logits = torch.randn(12, len(LABELS), dtype=torch.float32)
+    targets = torch.arange(12, dtype=torch.long) % len(LABELS)
+    zero_adj = torch.zeros(len(LABELS), dtype=torch.float32)
+
+    loss_none = family_margin_cross_entropy(logits, targets, family_margin=0.40, boost_hard_sisters=True, logit_adjust=None)
+    loss_zero = family_margin_cross_entropy(logits, targets, family_margin=0.40, boost_hard_sisters=True, logit_adjust=zero_adj)
+    assert torch.allclose(loss_none, loss_zero, atol=1e-6)
+
+    non_zero_adj = torch.linspace(-0.8, 0.8, len(LABELS), dtype=torch.float32)
+    loss_adj = family_margin_cross_entropy(logits, targets, family_margin=0.40, boost_hard_sisters=True, logit_adjust=non_zero_adj)
+    loss_manual = family_margin_cross_entropy(logits + non_zero_adj.unsqueeze(0), targets, family_margin=0.40, boost_hard_sisters=True, logit_adjust=None)
+    assert torch.allclose(loss_adj, loss_manual, atol=1e-6)
+    assert abs(float(loss_adj.item()) - float(loss_none.item())) > 1e-3
+
+
+def test_modal_full_144k_v2_config_contract() -> None:
+    """Validates canonical configs/ directory consolidation (7 files, all resolving cleanly)."""
+    from namethatllm.training.config_loader import load_training_config
+
+    expected_files = {
+        "train_qwen.json",
+        "train_bge.json",
+        "train_deberta.json",
+        "phase3_gates.json",
+        "phase3_specialists.json",
+        "export_embeddings.json",
+        "production_ensemble.json",
+    }
+    actual_files = {p.name for p in (WORKSPACE_DIR / "configs").iterdir() if p.is_file()}
+    assert actual_files == expected_files
+    for prof in ("modal_160k", "modal_test", "kaggle_36k"):
+        cfg = load_training_config(WORKSPACE_DIR / "configs" / "train_qwen.json", profile=prof)
+        assert cfg["active_profile"] == prof
+        assert cfg["backbone_family"] == "qwen"
+
+
+def test_modal_workers_fail_fast_on_missing_config_and_no_hardcoded_secrets(monkeypatch) -> None:
+    """Unified train_cloud_worker raises FileNotFoundError on missing config and has zero hardcoded tokens."""
+    import modal_trainer
+
+    src_text = (WORKSPACE_DIR / "scripts" / "modal_trainer.py").read_text(encoding="utf-8")
+    assert "KGAT_" not in src_text
+    assert 'modal.Secret.from_name("kaggle-secret")' in src_text
+    assert not hasattr(modal_trainer, "train_cloud_worker_h100")
+
+    worker = modal_trainer.train_cloud_worker
+    fn = getattr(worker, "local", worker)
+    try:
+        fn("configs/nonexistent_missing_cfg_999.json")
+        raise AssertionError("train_cloud_worker silently accepted missing config")
+    except FileNotFoundError as exc:
+        assert "Config file not found" in str(exc)
+
+    monkeypatch.delenv("KAGGLE_KEY", raising=False)
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    try:
+        modal_trainer._configure_kaggle_auth()
+        raise AssertionError("Expected RuntimeError when KAGGLE_KEY is unset")
+    except RuntimeError as exc:
+        assert "KAGGLE_KEY" in str(exc)
+
+
+def test_apply_lora_respects_gradient_checkpointing_flag() -> None:
+    """apply_lora enables gradient checkpointing by default and skips/disables it when gradient_checkpointing=False."""
+    from transformers import PretrainedConfig
+    from namethatllm.training.backbones.qwen import QwenAdapter
+
+    class _CkptLayer(nn.Module):
+        def __init__(self, hidden_size: int = 16) -> None:
+            super().__init__()
+            self.lin = nn.Linear(hidden_size, hidden_size)
+            self.gradient_checkpointing = False
+
+    class _CkptBackbone(nn.Module):
+        def __init__(self, hidden_size: int = 16) -> None:
+            super().__init__()
+            self.config = PretrainedConfig(hidden_size=hidden_size, num_hidden_layers=2)
+            self.layers = nn.ModuleList([_CkptLayer(hidden_size)])
+            self.enable_calls = 0
+            self.disable_calls = 0
+            self.input_grad_calls = 0
+
+        def enable_input_require_grads(self) -> None:
+            self.input_grad_calls += 1
+
+        def gradient_checkpointing_enable(self, **kwargs) -> None:
+            self.enable_calls += 1
+
+        def gradient_checkpointing_disable(self) -> None:
+            self.disable_calls += 1
+
+    adapter = QwenAdapter()
+
+    bb_default = _CkptBackbone()
+    peft_default = adapter.apply_lora(bb_default, {"lora_r": 4, "lora_alpha": 8, "lora_target_modules": ["lin"]}, is_eval_only=False)
+    assert bb_default.enable_calls == 1
+    assert bb_default.input_grad_calls >= 1
+    assert any(getattr(m, "gradient_checkpointing", False) for m in peft_default.modules())
+
+    bb_off = _CkptBackbone()
+    peft_off = adapter.apply_lora(
+        bb_off,
+        {"lora_r": 4, "lora_alpha": 8, "lora_target_modules": ["lin"], "gradient_checkpointing": False},
+        is_eval_only=False,
+    )
+    assert bb_off.enable_calls == 0
+    # get_peft_model calls enable_input_require_grads once internally, while apply_lora's own guard skips it when False.
+    assert bb_default.input_grad_calls == bb_off.input_grad_calls + 1
+    assert bb_off.disable_calls == 1
+    assert not any(getattr(m, "gradient_checkpointing", False) for m in peft_off.modules())
+
+
+def test_stage_speed_stats_ratio_throughput_and_modal_gpu_rates() -> None:
+    """_stage_speed_stats computes ratio throughput total_samples/total_step_sec and pricing supports requested_gpu."""
+    from namethatllm.training.reporting import _estimate_hourly_rate_usd, _evaluate_run_health, _stage_speed_stats
+
+    rows = [
+        {"samples_seen": 32, "tokens_seen": 3200, "step_sec": 0.5, "samples_per_sec": 64.0, "tokens_per_sec": 6400.0},
+        {"samples_seen": 64, "tokens_seen": 6400, "step_sec": 1.5, "samples_per_sec": 21.3333, "tokens_per_sec": 2133.33},
+    ]
+    stats = _stage_speed_stats(rows)
+    assert abs(stats["samples_per_sec"] - 32.0) < 1e-6  # vs arithmetic mean 42.67
+    assert abs(stats["tokens_per_sec"] - 3200.0) < 1e-6
+
+    rows_no_cum = [
+        {"step_sec": 0.5, "samples_per_sec": 60.0, "tokens_per_sec": 6000.0},
+        {"step_sec": 1.5, "samples_per_sec": 20.0, "tokens_per_sec": 2000.0},
+    ]
+    fallback = _stage_speed_stats(rows_no_cum)
+    assert abs(fallback["samples_per_sec"] - 40.0) < 1e-6
+
+    assert _estimate_hourly_rate_usd("NVIDIA H100 80GB HBM3", 80.0, 1)[0] == 3.95
+    assert _estimate_hourly_rate_usd("NVIDIA H200", 141.0, 1)[0] == 4.54
+    assert _estimate_hourly_rate_usd("NVIDIA B200", 180.0, 1)[0] == 6.25
+    assert _estimate_hourly_rate_usd("NVIDIA A100-SXM4-80GB", 80.0, 1)[0] == 2.50
+    assert _estimate_hourly_rate_usd("NVIDIA L40S", 48.0, 1)[0] == 1.95
+    assert _estimate_hourly_rate_usd("NVIDIA A10G", 24.0, 1)[0] == 1.10
+    assert _estimate_hourly_rate_usd("NVIDIA L4", 24.0, 1)[0] == 0.80
+
+    up_rate, up_label = _estimate_hourly_rate_usd("NVIDIA H200", 141.0, 1, requested_gpu="H100")
+    assert up_rate == 3.95
+    assert "billed at requested tier" in up_label
+    health = _evaluate_run_health(
+        step_telemetry=[
+            {"stage": 1, "step": 1, "loss": 1.5, "grad_norm": 1.0, "lora_grad_norm": 0.3, "head_grad_norm": 0.9, "step_sec": 1.0, "samples_seen": 32, "tokens_seen": 3200, "samples_per_sec": 32.0, "tokens_per_sec": 3200.0},
+        ],
+        milestone_history=[],
+        model_context={
+            "gpu_name": "NVIDIA H200",
+            "requested_gpu": "H100",
+            "gpu_count": 1,
+            "total_vram_gb": 141.0,
+            "total_wall_sec": 3600.0,
+        },
+    )
+    sc = health["speed_cost"]
+    assert abs(sc["hourly_rate_usd"] - 3.95) < 1e-6
+    assert abs(sc["est_cost_usd"] - 3.95) < 1e-6
+    assert "NVIDIA H200" in sc["detail"]
+    assert "billed at requested tier" in sc["detail"]
+
+
+def test_stage1_epoch_offset_disjoint_slices(tmp_path: Path, monkeypatch) -> None:
+    """stage1.epoch_offset=1 selects disjoint Epoch-2 pool rows both directly and through engine._run_stage1."""
+    from transformers import PretrainedConfig
+    from namethatllm.training import engine as eng_mod
+    from namethatllm.training.data import build_targeted_epoch_indices
+
+    labels_arr = np.repeat(np.arange(len(LABELS), dtype=np.int64), 4)  # 4 per class
+    quotas = {m: 2 for m in LABELS}
+    idx0 = build_targeted_epoch_indices(labels_arr, quotas, epoch=0, seed=42, class_labels=list(LABELS))
+    idx1 = build_targeted_epoch_indices(labels_arr, quotas, epoch=1, seed=42, class_labels=list(LABELS))
+    assert set(idx0.tolist()).isdisjoint(set(idx1.tolist()))
+
+    # Also verify run_training_pipeline passes epoch = ep + epoch_offset to build_targeted_epoch_indices
+    recorded_epochs: list[int] = []
+    orig_builder = eng_mod.build_targeted_epoch_indices
+
+    def _spy_builder(*args, **kwargs):
+        recorded_epochs.append(int(kwargs["epoch"]))
+        return orig_builder(*args, **kwargs)
+
+    monkeypatch.setattr(eng_mod, "build_targeted_epoch_indices", _spy_builder)
+
+    inp = tmp_path / "inp"
+    inp.mkdir()
+    pd.DataFrame([{"prompt_id": f"p{r}", "model": m, "text": f"Gold {r} {m} text payload."} for r in range(2) for m in LABELS]).to_csv(inp / "train.csv", index=False)
+    pd.DataFrame([{"text": f"Pool row {r} by {m} valid long sequence text payload.", "model": m, "match_weight": 1.0, "priority": 1} for r in range(4) for m in LABELS]).to_parquet(inp / "clean_master_pool_v2.parquet", index=False)
+
+    class _MinLayer(nn.Module):
+        def __init__(self, h: int = 16) -> None:
+            super().__init__()
+            self.lin = nn.Linear(h, h)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.1 * self.lin(x)
+
+    class _MinBB(nn.Module):
+        def __init__(self, h: int = 16, n_l: int = 2) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(128, h)
+            self.layers = nn.ModuleList([_MinLayer(h) for _ in range(n_l)])
+            self.config = PretrainedConfig(hidden_size=h, num_hidden_layers=n_l, vocab_size=128)
+
+        def forward(self, input_ids, **kwargs):
+            h = self.embed(input_ids.clamp(0, 127))
+            hs = [h]
+            for l in self.layers:
+                h = l(h)
+                hs.append(h)
+            return SimpleNamespace(last_hidden_state=h, hidden_states=tuple(hs))
+
+    class _MinTok:
+        pad_token_id, eos_token_id = 0, 2
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [ord(c) % 60 + 5 for c in str(text)[:16]]}
+
+        def __len__(self) -> int:
+            return 128
+
+    run_training_pipeline({
+        "backbone_family": "qwen",
+        "backbone": "mock-qwen",
+        "name": "epoch_offset_smoke",
+        "fresh_init": True,
+        "eval_benchmark": False,
+        "input_dir": str(inp),
+        "output_dir": str(tmp_path / "out_off"),
+        "layers": [1, 2],
+        "keep_layers": 2,
+        "max_len": 20,
+        "lora_r": 4,
+        "lora_alpha": 8,
+        "lora_target_modules": ["lin"],
+        "gradient_checkpointing": False,
+        "smoke": True,
+        "mock_tokenizer": _MinTok(),
+        "mock_backbone": _MinBB(),
+        "stage1": {"enabled": True, "epochs": 1, "epoch_offset": 1, "batch_size": 4, "gradient_accumulation_steps": 1, "save_steps": 0, "class_quotas": quotas},
+        "stage2": {"enabled": False, "check_overfitting": False},
+    })
+    assert recorded_epochs == [1]
+
+
+def test_modal_full_160k_v2_config_contract() -> None:
+    """Validates train_qwen.json modal_160k profile quotas, gradient checkpointing, and Bench-1800 milestones."""
+    from namethatllm.training.config_loader import load_training_config
+
+    cfg = load_training_config(WORKSPACE_DIR / "configs" / "train_qwen.json", profile="modal_160k")
+    assert cfg["name"] == "qwen3_14b_inhouse_v2_modal_160k"
+    assert cfg["output_dir"] == "export_inhouse_qwen3_14b_v2_160k"
+    assert cfg["hardware"] == {
+        "gpu": "H100",
+        "cpu": 4,
+        "memory_mb": 32768,
+        "timeout_sec": 21600,
+        "gradient_checkpointing": False,
+        "bf16": "auto",
+        "num_workers": 2,
+    }
+    assert cfg["gradient_checkpointing"] is False
+    assert cfg["family_margin"] == 0.40
+    s1 = cfg["stage1"]
+    assert set(s1["class_quotas"].keys()) == set(LABELS)
+    assert sum(s1["class_quotas"].values()) == 160000 == s1["max_samples"]
+    eff_bs1 = s1["batch_size"] * s1["gradient_accumulation_steps"]
+    assert eff_bs1 == 32 and 160000 % eff_bs1 == 0
+    assert (s1["batch_size"], s1["gradient_accumulation_steps"], s1["eval_batch_size"]) == (16, 2, 32)
+    assert (s1["eval_steps"], s1["eval_subset_size"], s1["save_steps"]) == (500, 1800, 1000)
+    assert s1["restore_best_before_stage2"] is False
+    assert s1["logit_adjust_tau"] == 1.0
+    assert s1["class_weights"] == {}
+    s2 = cfg["stage2"]
+    assert (s2["batch_size"], s2["gradient_accumulation_steps"], s2["epochs"], s2["swa"]) == (9, 2, 2, True)
+
+
 
 
 

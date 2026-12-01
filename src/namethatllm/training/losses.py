@@ -46,6 +46,9 @@ def _build_sister_mask(device: torch.device, boosted: bool = False) -> torch.Ten
             (9, 12): 1.5, (12, 9): 1.5,
             (9, 13): 1.6, (13, 9): 1.6,
             (9, 11): 1.3, (11, 9): 1.3,
+            (10, 12): 1.75, (12, 10): 1.75,
+            (12, 13): 1.65, (13, 12): 1.65,
+            (10, 11): 1.35, (11, 10): 1.35,
             (13, 10): 1.5, (10, 13): 1.5,
             (15, 16): 1.8, (16, 15): 1.8,
             (17, 16): 1.85, (16, 17): 1.75,
@@ -77,9 +80,12 @@ def family_margin_cross_entropy(
     weight: torch.Tensor | None = None,
     boost_hard_sisters: bool = True,
     sample_weight: torch.Tensor | None = None,
+    logit_adjust: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Computes Cross-Entropy with Additive Sibling Margin Penalty."""
+    """Computes Cross-Entropy with optional Logit Adjustment (Menon et al.) and Additive Sibling Margin Penalty."""
     labels_dev = labels.to(logits.device)
+    if logit_adjust is not None:
+        logits = logits + logit_adjust.to(logits.device, dtype=logits.dtype).unsqueeze(0)
     if family_margin > 0.0:
         num_cls = logits.shape[1]
         if num_cls == K:

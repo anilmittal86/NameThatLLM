@@ -6,10 +6,10 @@ Re-exports all modular training primitives from `namethatllm.training.*`.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from .layer_probing import build_supervised_family_subspace, engineer_multiview_features, run_all_layers_probe_sweep
+from .training.config_loader import load_training_config
 from .training.backbones import (
     _BACKBONE_REGISTRY,
     BaseBackboneAdapter,
@@ -81,6 +81,8 @@ run_bge_v2_stage1 = run_encoder_stage1
 def main() -> None:
     parser = argparse.ArgumentParser(description="NameThatLLM Training & Gate Pipeline")
     parser.add_argument("--config", type=str, default=None, help="Path to config JSON")
+    parser.add_argument("--profile", type=str, default=None, help="Named profile inside profiled config JSON")
+    parser.add_argument("--override", nargs="*", default=None, help="Dot-path key=value config overrides")
     parser.add_argument("--from-embeddings-dir", type=str, default=None, help="Offline training from exported embeddings")
     parser.add_argument("--target-family", type=str, default="gemini", help="Target family for gate training")
     parser.add_argument("--output-dir", type=str, default=None, help="Output directory")
@@ -106,7 +108,7 @@ def main() -> None:
             layer_weighting=not args.no_layer_weighting,
         )
     elif args.config:
-        run_training_pipeline(json.loads(Path(args.config).read_text(encoding="utf-8")))
+        run_training_pipeline(load_training_config(args.config, profile=args.profile, overrides=args.override))
 
 
 if __name__ == "__main__":

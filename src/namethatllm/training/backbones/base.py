@@ -60,7 +60,8 @@ class BaseBackboneAdapter(ABC):
             major_cap = torch.cuda.get_device_capability(0)[0]
             is_ampere_or_newer = major_cap >= 8
             total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        use_bf16 = bool(cfg.get("bf16", False) or is_ampere_or_newer)
+        bf16_cfg = cfg.get("bf16")
+        use_bf16 = bool(bf16_cfg) if isinstance(bf16_cfg, bool) else bool(is_ampere_or_newer)
         compute_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
         return PrecisionSpec(
             compute_dtype=compute_dtype,
@@ -120,7 +121,7 @@ class BaseBackboneAdapter(ABC):
         except Exception:
             pass
 
-        if hasattr(base_model, "enable_input_require_grads"):
+        if hasattr(base_model, "enable_input_require_grads") and not is_eval_only and bool(cfg.get("gradient_checkpointing", True)):
             base_model.enable_input_require_grads()
 
         linear_mod_names = {
@@ -149,7 +150,9 @@ class BaseBackboneAdapter(ABC):
             if p.requires_grad and p.dtype != torch.float32:
                 p.data = p.data.float()
 
-        if not is_eval_only:
+        if is_eval_only:
+            peft_model.eval()
+        elif bool(cfg.get("gradient_checkpointing", True)):
             if hasattr(peft_model, "gradient_checkpointing_enable"):
                 try:
                     peft_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -159,7 +162,11 @@ class BaseBackboneAdapter(ABC):
                 if hasattr(mod, "gradient_checkpointing"):
                     mod.gradient_checkpointing = True
         else:
-            peft_model.eval()
+            if hasattr(peft_model, "gradient_checkpointing_disable"):
+                peft_model.gradient_checkpointing_disable()
+            for mod in peft_model.modules():
+                if hasattr(mod, "gradient_checkpointing"):
+                    mod.gradient_checkpointing = False
         return peft_model
 
     @abstractmethod

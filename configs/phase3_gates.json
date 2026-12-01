@@ -4,6 +4,10 @@
   "description": "Consolidated Phase 3 Supervised Subspace + Regularized MLP/Ridge Family Gates (OOF Fisher Stacking, Noise Injection, High Alpha)",
   "pipeline_mode": "family_gate",
   "backbone": "Qwen/Qwen3-14B-Base",
+  "hardware": {
+    "gpu": "A100-80GB",
+    "timeout_sec": 3600
+  },
   "keep_layers": 27,
   "layers": [2, 4, 6, 9, 13, 17, 22, 27],
   "max_len": 384,

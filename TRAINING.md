@@ -90,7 +90,7 @@ $$Z = \left[ \tilde{h}^{(2)} \,\|\, \tilde{h}^{(4)} \,\|\, \dots \,\|\, \tilde{h
 
 ## 3. Two-Stage Training Curriculum
 
-The model undergoes a disciplined two-stage training regimen defined in [`configs/training_lora.json`](file:///c:/Projects/NameThatLLM-Anitgravity/configs/training_lora.json):
+The model undergoes a disciplined two-stage training regimen defined in [`configs/train_qwen.json`](file:///c:/Projects/NameThatLLM-Anitgravity/configs/train_qwen.json):
 
 ```
                       [ pool_120k.parquet ] (120k Unique Synthetic Texts)
@@ -305,9 +305,9 @@ modal setup
 ```
 
 ### 5.2 Launch Champion 14B Two-Stage LoRA Training
-Train the full 18-class champion model on an NVIDIA A100-80GB SXM instance:
+Train the full 18-class champion model on an NVIDIA GPU instance via Modal:
 ```powershell
-modal run scripts/modal_trainer.py --config configs/training_lora.json
+modal run scripts/modal_trainer.py --config configs/train_qwen.json --profile modal_160k
 ```
 - **Compute Time**: $\sim 3.2$ hours.
 - **Estimated Cost**: $\sim \$8.00$.
@@ -315,7 +315,7 @@ modal run scripts/modal_trainer.py --config configs/training_lora.json
 ### 5.3 Launch Family Specialists / Gate Training
 Train the sister-pair specialist models across all 4 key families:
 ```powershell
-modal run scripts/modal_trainer.py --config configs/training_specialists.json
+modal run scripts/modal_trainer.py --config configs/phase3_specialists.json
 ```
 
 ### 5.4 Re-Export Calibrated Heads (Path A Centering)

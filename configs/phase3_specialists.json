@@ -3,6 +3,10 @@
   "name": "family_specialists_suite",
   "description": "Unified Family-Specialist Training Suite for Qwen3-14B (Gemini, GLM, GPT) and DeBERTa-v3-Large (Gemini Quarantine Specialist)",
   "backbone": "Qwen/Qwen3-14B-Base",
+  "hardware": {
+    "gpu": "A100-80GB",
+    "timeout_sec": 14400
+  },
   "keep_layers": 27,
   "layers": [2, 4, 6, 9, 13, 17, 22, 27],
   "max_len": 384,

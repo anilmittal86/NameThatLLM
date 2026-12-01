@@ -451,8 +451,9 @@ class TestTrainer(unittest.TestCase):
         self.assertTrue(sub_out.exists())
 
         trn_out = compile_training_notebook(
-            repo_root / "configs" / "training_lora.json",
-            repo_root / "kernels" / "training" / "lora_training.ipynb"
+            repo_root / "configs" / "train_qwen.json",
+            repo_root / "kernels" / "training" / "lora_training.ipynb",
+            profile="kaggle_36k",
         )
         self.assertTrue(trn_out.exists())
 
@@ -983,9 +984,11 @@ class TestTrainer(unittest.TestCase):
         self.assertNotEqual(sorted(batches), ordered_pairs)
 
     def test_v2_training_lora_config_36k_contract(self):
-        """Part 4.7: training_lora.json is valid JSON with all 18 LABELS and 36,000 exact quota total."""
-        cfg_path = Path(__file__).resolve().parent.parent / "configs" / "training_lora.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        """Part 4.7: train_qwen.json kaggle_36k profile is valid JSON with all 18 LABELS and 36,000 exact quota total."""
+        from namethatllm.training.config_loader import load_training_config
+
+        cfg_path = Path(__file__).resolve().parent.parent / "configs" / "train_qwen.json"
+        cfg = load_training_config(cfg_path, profile="kaggle_36k")
         self.assertEqual(cfg["version"], "3.1.0")
         self.assertEqual(cfg["backbone_family"], "qwen")
         s1 = cfg["stage1"]

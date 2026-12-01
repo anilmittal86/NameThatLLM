@@ -42,6 +42,7 @@ from ..experiment_logger import ExperimentLedger
 from ..postprocess import sinkhorn_balancing
 from .backbones import resolve_backbone_adapter
 from .backbones.base import BaseBackboneAdapter, PrecisionSpec, TokenizationSpec
+from .config_loader import write_resolved_config
 from .data import (
     PROBLEM_WATCH_CLASSES,
     BucketedLengthBatchSampler,
@@ -177,10 +178,11 @@ def train_prompt_group_step(
     was_training = model.training
     model.eval()
     z_chunks = []
+    pass1_bs = max(4, int(micro_batch_size))
     with torch.no_grad():
         with torch.amp.autocast("cuda", enabled=torch.cuda.is_available(), dtype=compute_dtype):
-            for s in range(0, N, 4):
-                e = min(s + 4, N)
+            for s in range(0, N, pass1_bs):
+                e = min(s + pass1_bs, N)
                 mb_mask = attention_mask[s:e]
                 max_l = max(int(mb_mask.sum(dim=1).max().item()), 2)
                 z_c = model.forward_features(input_ids[s:e, :max_l], mb_mask[:, :max_l], drop_first_token=drop_first_token)
@@ -511,6 +513,7 @@ def _run_stage1(
     print("==========================================================================================\n")
 
     epochs1 = int(stage1_cfg.get("epochs", 1))
+    epoch_offset = int(stage1_cfg.get("epoch_offset", 0))
     num_classes = len(active_labels)
     max_s = int(stage1_cfg.get("max_samples", 2000 * num_classes if is_specialist else 150000))
     explicit_quotas = stage1_cfg.get("class_quotas")
@@ -529,7 +532,7 @@ def _run_stage1(
                     f"[Trainer Warning] stage1.class_quotas sum ({quota_sum}) != stage1.max_samples ({int(stage1_cfg['max_samples'])}); using class_quotas."
                 )
         epoch_plans = [
-            build_targeted_epoch_indices(present_y_arr, quotas_map, epoch=ep, seed=42, class_labels=present_labels)
+            build_targeted_epoch_indices(present_y_arr, quotas_map, epoch=ep + epoch_offset, seed=42, class_labels=present_labels)
             for ep in range(epochs1)
         ]
     elif len(df_p) > max_s or oversample_to_target:
@@ -537,11 +540,11 @@ def _run_stage1(
         total_multiplier = max(sum(cls_multipliers.values()), 1e-6)
         quotas_map = {lbl: max(1, int(round(max_s * (cls_multipliers[lbl] / total_multiplier)))) for lbl in present_labels}
         epoch_plans = [
-            build_targeted_epoch_indices(present_y_arr, quotas_map, epoch=ep, seed=42, class_labels=present_labels)
+            build_targeted_epoch_indices(present_y_arr, quotas_map, epoch=ep + epoch_offset, seed=42, class_labels=present_labels)
             for ep in range(epochs1)
         ]
     else:
-        epoch_plans = [np.random.RandomState(42 + ep).permutation(len(df_p)) for ep in range(epochs1)]
+        epoch_plans = [np.random.RandomState(42 + ep + epoch_offset).permutation(len(df_p)) for ep in range(epochs1)]
 
     print("[Trainer Stage 1] Epoch-1 Scheduled Sequence Counts:", {lbl: int((df_p.iloc[epoch_plans[0]]["model"] == lbl).sum()) for lbl in present_labels})
 
@@ -572,6 +575,22 @@ def _run_stage1(
     boost_hard = bool(train_cfg.get("boost_hard_sisters", True))
     s1_supcon_w = float(stage1_cfg.get("supcon_weight", 0.0))
     s1_label_smooth = float(stage1_cfg.get("label_smoothing", 0.0))
+
+    c_counts = np.zeros(num_classes, dtype=np.float64)
+    if epoch_plans and len(epoch_plans[0]) > 0:
+        vc = df_p.iloc[epoch_plans[0]]["model"].value_counts()
+        for lbl, c_i in sub_lab2i.items():
+            c_counts[c_i] = float(vc.get(lbl, 0))
+    tau = float(stage1_cfg.get("logit_adjust_tau", 0.0))
+    s1_logit_adjust: torch.Tensor | None = None
+    if tau > 0.0 and c_counts.sum() > 0.0:
+        probs_prior = (c_counts + 1e-6) / float((c_counts + 1e-6).sum())
+        s1_logit_adjust = torch.tensor(np.log(probs_prior) * tau, dtype=torch.float32, device=device)
+        s1_logit_adjust = s1_logit_adjust - s1_logit_adjust.mean()
+        print(
+            f"[Trainer Stage 1] Enabled Logit Adjustment (tau={tau:.2f}, "
+            f"min_adj={float(s1_logit_adjust.min().item()):.3f}, max_adj={float(s1_logit_adjust.max().item()):.3f})"
+        )
 
     scaler1, manual_scaler1 = adapter.build_scalers(precision, device)
     if manual_scaler1 is not None and manual_scaler1.is_enabled():
@@ -652,9 +671,20 @@ def _run_stage1(
             tok_spec=tok_spec,
             sample_weights=ep_weights,
         )
-        bucket_sampler = BucketedLengthBatchSampler(ep_lengths, batch_size=bs1, shuffle=True, seed=42 + ep)
-        bucket_sampler.set_epoch(ep)
-        loader1 = DataLoader(ds_ep, batch_sampler=bucket_sampler, collate_fn=collate_fn_s1)
+        bucket_sampler = BucketedLengthBatchSampler(ep_lengths, batch_size=bs1, shuffle=True, seed=42 + ep + epoch_offset)
+        bucket_sampler.set_epoch(ep + epoch_offset)
+        dl_workers = int(stage1_cfg.get("num_workers", 2 if (torch.cuda.is_available() and not train_cfg.get("smoke", False)) else 0))
+        dl_pin = bool(torch.cuda.is_available())
+        dl_kwargs: dict[str, Any] = {
+            "batch_sampler": bucket_sampler,
+            "collate_fn": collate_fn_s1,
+            "num_workers": dl_workers,
+            "pin_memory": dl_pin,
+        }
+        if dl_workers > 0:
+            dl_kwargs["persistent_workers"] = True
+            dl_kwargs["prefetch_factor"] = 2
+        loader1 = DataLoader(ds_ep, **dl_kwargs)
         n_batches1 = len(loader1)
         n_ep_samples = len(ds_ep)
         opt1.zero_grad(set_to_none=True)
@@ -682,6 +712,7 @@ def _run_stage1(
                     weight=stage1_class_weights,
                     boost_hard_sisters=boost_hard,
                     sample_weight=sw_s1,
+                    logit_adjust=s1_logit_adjust,
                 )
                 loss_sup = (
                     compute_supcon_loss(Z_s1, labels_dev, temperature=0.10, prototypes=model.plain_head.weight.detach())
@@ -838,6 +869,7 @@ def _run_stage1(
     if run_context is not None:
         run_context["s1_samples_seen"] = int(s1_samples_seen)
         run_context["s1_supcon_weight"] = float(s1_supcon_w)
+        run_context["s1_logit_adjust_tau"] = float(tau)
         run_context["stage1_sec"] = float(sum(float(r["step_sec"]) for r in step_telemetry if int(r.get("stage", 0)) == 1))
     _save_step_telemetry(step_telemetry, out_dir)
     if bench_bundle is not None:
@@ -872,12 +904,47 @@ def _run_stage1(
                 pass
         if best_s1_state is not None and bool(stage1_cfg.get("restore_best_before_stage2", True)) and best_s1_bacc > end_sub_bacc + 0.005:
             print(
-                f"[Trainer Stage 1] Restoring best milestone weights (Sub BAcc={best_s1_bacc*100:.2f}% > End Sub BAcc={end_sub_bacc*100:.2f}%) before Stage 2."
+                f"[Trainer Stage 1] Restoring best milestone weights (Sub BAcc={best_s1_bacc*100:.2f}% > End Sub BAcc={end_sub_bacc*100:.2f}%) before Stage 2; updating S1_End_Full milestone."
             )
             with torch.no_grad():
                 for n, p in model.named_parameters():
                     if n in best_s1_state:
                         p.data.copy_(best_s1_state[n].to(p.device, dtype=p.dtype))
+            restored_m, restored_lg = _evaluate_bench_checkpoint(
+                model=model,
+                tok=tok,
+                texts=full_texts,
+                y_true=full_y,
+                max_len=tok_spec.max_len,
+                device=device,
+                compute_dtype=precision.compute_dtype,
+                drop_first_token=tok_spec.drop_first_token,
+                tag="S1_End_Full",
+                end_id=tok_spec.end_id,
+                cls_id=tok_spec.cls_id,
+                pad_id=tok_spec.pad_id,
+                batch_size=bench_eval_bs,
+                out_dir=out_dir,
+                history=None,
+                samples_seen=s1_samples_seen,
+                elapsed_sec=float(time.time() - s1_start),
+            )
+            restored_sub_bacc = float(balanced_accuracy_score(sub_y, restored_lg[sub_idx_arr].argmax(axis=1)))
+            if milestone_history and milestone_history[-1].get("tag") == "S1_End_Full":
+                milestone_history[-1].update({
+                    "bacc": float(restored_m["bacc"]),
+                    "nll": float(restored_m["nll"]),
+                    "gem_within_bacc": float(restored_m["gem_within_bacc"]),
+                    "gem_retention": float(restored_m["gem_retention"]),
+                    "sister_37_38_acc": float(restored_m["sister_37_38_acc"]),
+                    "sub_bacc": restored_sub_bacc,
+                    "sub_n_samples": int(len(sub_y)),
+                    "restored_from_best": True,
+                })
+                try:
+                    (out_dir / "milestone_history.json").write_text(json.dumps(milestone_history, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
     del opt1, sched1, df_p, best_s1_state
     gc.collect()
     if torch.cuda.is_available():
@@ -885,18 +952,19 @@ def _run_stage1(
 
     try:
         with adapter.export_context(model.backbone):
-            export_compatible_checkpoint(
-                model=model,
-                output_dir=out_dir,
-                layers=layers,
-                keep=keep_layers,
-                max_len=tok_spec.max_len,
-                end_id=tok_spec.end_id if tok_spec.end_id is not None else 0,
-                backbone_name=backbone_name,
-                class_labels=active_labels,
-                target_family=target_family if is_specialist else None,
-            )
-        print(f"[Trainer] Safe intermediate Stage 1 checkpoint exported to {out_dir}")
+            for s1_export_dir in (out_dir, out_dir / "stage1_end"):
+                export_compatible_checkpoint(
+                    model=model,
+                    output_dir=s1_export_dir,
+                    layers=layers,
+                    keep=keep_layers,
+                    max_len=tok_spec.max_len,
+                    end_id=tok_spec.end_id if tok_spec.end_id is not None else 0,
+                    backbone_name=backbone_name,
+                    class_labels=active_labels,
+                    target_family=target_family if is_specialist else None,
+                )
+        print(f"[Trainer] Safe intermediate Stage 1 checkpoint exported to {out_dir} and {out_dir / 'stage1_end'}")
         if step_callback is not None:
             step_callback("checkpoint_saved", "stage1_finished")
     except Exception as e:
@@ -1233,6 +1301,10 @@ def run_training_pipeline(
 ) -> Any:
     """Executes the unified multi-layer LoRA training pipeline delegated by backbone strategy adapter."""
     _setup_training_env()
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     train_cfg = train_cfg or {}
 
     adapter = resolve_backbone_adapter(train_cfg)
@@ -1449,6 +1521,8 @@ def run_training_pipeline(
         print(f"[Trainer] Phase 3 Family Gate Training Complete: {gate_res}")
         return out_dir
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_resolved_config(train_cfg, out_dir)
     pipeline_start = time.time()
     milestone_history: list[dict[str, Any]] = []
     run_context: dict[str, Any] = {
@@ -1801,8 +1875,11 @@ def run_training_pipeline(
                 "stage2_sec": float(run_context.get("stage2_sec", 0.0)),
                 "s1_supcon_weight": run_context.get("s1_supcon_weight"),
                 "s2_supcon_weight": run_context.get("s2_supcon_weight"),
+                "s1_logit_adjust_tau": run_context.get("s1_logit_adjust_tau"),
                 "per_layer_layernorm": len(getattr(model, "norms", [])) > 0,
                 "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+                "requested_gpu": train_cfg.get("requested_gpu")
+                or (train_cfg.get("hardware", {}).get("gpu") if isinstance(train_cfg.get("hardware"), dict) else None),
                 "gpu_count": int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
                 "total_vram_gb": float(precision.total_vram_gb),
                 "total_wall_sec": float(time.time() - pipeline_start),
@@ -1859,6 +1936,7 @@ def run_encoder_stage1(
 
     save_root = Path(checkpoint_base) if checkpoint_base is not None else Path(out_cfg["checkpoint_dir"])
     save_root.mkdir(parents=True, exist_ok=True)
+    write_resolved_config(config, save_root)
     df_pool, df_train, df_bench = load_zero_leak_stage1_pool(
         datasets_dir=datasets_dir,
         weight_clip=tuple(loss_cfg["match_weight_clip"]),

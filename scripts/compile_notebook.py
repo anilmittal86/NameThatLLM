@@ -8,8 +8,12 @@ import ast
 import json
 import re
 import argparse
+import sys
 from pathlib import Path
 from typing import List, Dict, Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from namethatllm.training.config_loader import load_training_config
 
 SUBMISSION_MODULES = [
     "config.py",
@@ -24,8 +28,8 @@ SUBMISSION_MODULES = [
 TRAINING_MODULES = [
     "config.py", "lexical_engine.py", "wpca_gaussian.py", "neural_extractor.py",
     "postprocess.py", "ablation.py", "layer_probing.py", "experiment_logger.py",
-    "training/backbones/base.py", "training/losses.py", "training/modeling.py",
-    "training/data.py", "training/evaluation.py", "training/embeddings.py",
+    "training/backbones/base.py", "training/config_loader.py", "training/losses.py", "training/modeling.py",
+    "training/data.py", "training/evaluation.py", "training/embeddings.py", "training/reporting.py",
     "training/gates.py", "training/backbones/qwen.py", "training/backbones/deberta.py",
     "training/backbones/bge.py", "training/backbones/__init__.py",
     "training/engine.py", "trainer.py",
@@ -93,10 +97,10 @@ def compile_submission_notebook(config_path: Path, output_path: Path) -> Path:
 
 compile_notebook = compile_submission_notebook
 
-def compile_training_notebook(config_path: Path, output_path: Path) -> Path:
+def compile_training_notebook(config_path: Path, output_path: Path, profile: str | None = None) -> Path:
     repo_root = Path(__file__).resolve().parents[1]
     pkg_dir = repo_root / "src" / "namethatllm"
-    cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+    cfg_data = load_training_config(config_path, profile=profile)
 
     cells = []
     for mod in TRAINING_MODULES:
@@ -118,7 +122,8 @@ if __name__ == "__main__":
     parser.add_argument("--target", choices=["submission", "training", "all"], default="all")
     parser.add_argument("--config", default="configs/production_ensemble.json")
     parser.add_argument("--output", default="kernels/submission/kaggle_submission.ipynb")
-    parser.add_argument("--training-config", default="configs/training_lora.json")
+    parser.add_argument("--training-config", default="configs/train_qwen.json")
+    parser.add_argument("--profile", default=None)
     parser.add_argument("--training-output", default="kernels/training/lora_training.ipynb")
     args = parser.parse_args()
 
@@ -127,5 +132,6 @@ if __name__ == "__main__":
         out_sub = compile_submission_notebook(repo / args.config, repo / args.output)
         print(f"[Compiler] Successfully compiled submission notebook to {out_sub}")
     if args.target in ("training", "all"):
-        out_trn = compile_training_notebook(repo / args.training_config, repo / args.training_output)
+        prof = args.profile or ("kaggle_36k" if args.training_config == "configs/train_qwen.json" else None)
+        out_trn = compile_training_notebook(repo / args.training_config, repo / args.training_output, profile=prof)
         print(f"[Compiler] Successfully compiled training notebook to {out_trn}")

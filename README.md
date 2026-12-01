@@ -273,7 +273,12 @@ NameThatLLM/
 │   └── quarantine/                      # Purged corrupt Gemini 3.7 records (DO NOT USE)
 ├── configs/
 │   ├── production_ensemble.json         # Declarative weights, floors, and thresholds
-│   └── training_lora.json               # Two-stage LoRA hyperparameters
+│   ├── train_qwen.json                  # Canonical Two-Stage Qwen3-14B config (Modal & Kaggle profiles)
+│   ├── train_bge.json                   # BGE-M3 encoder LoRA config
+│   ├── train_deberta.json               # DeBERTa-v3-Large specialist suite config
+│   ├── phase3_gates.json                # Family MLP/Ridge gate configs
+│   ├── phase3_specialists.json          # Per-family specialist training suite
+│   └── export_embeddings.json           # Multi-layer embedding extraction config
 ├── kernels/
 │   ├── submission/                      # Compiled Kaggle submission notebook
 │   └── training/                        # Compiled Kaggle training notebook
@@ -337,10 +342,10 @@ python -m modal run scripts/modal_trainer.py --mode sync
 python -m modal run scripts/modal_trainer.py --mode smoke
 
 # 3. Full champion training (detached)
-python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/training_lora.json
+python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/train_qwen.json --profile modal_160k
 
 # 4. Family specialist training
-python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/training_specialists.json
+python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/phase3_specialists.json
 
 # 5. Pull trained checkpoints locally
 python -m modal volume get ntl-checkpoints export_champion_qwen3_14b ./checkpoints/

@@ -7,7 +7,9 @@ Mounts namethatllm and configs, delegating execution to run_training_pipeline.
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -18,6 +20,8 @@ repo_root = Path(__file__).resolve().parents[1]
 src_dir = repo_root / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
+
+from namethatllm.training.config_loader import extract_modal_hardware_options, load_training_config
 
 try:
     import modal
@@ -63,6 +67,114 @@ def download_run_reports(
 
     print(f"[Modal Sync] Downloaded {downloaded} report file(s) from '/checkpoints/{remote_reports}' -> {local_dir}")
     return local_dir
+
+
+def _configure_kaggle_auth() -> None:
+    """Writes Kaggle auth files from KAGGLE_KEY env / Modal secret without hardcoded credentials."""
+    kg_token = os.environ.get("KAGGLE_KEY") or os.environ.get("KAGGLE_API_TOKEN")
+    if not kg_token:
+        raise RuntimeError(
+            "Missing Kaggle API key: configure Modal Secret 'kaggle-secret' (KAGGLE_KEY / KAGGLE_USERNAME) "
+            "or set the KAGGLE_KEY environment variable."
+        )
+    kg_user = os.environ.get("KAGGLE_USERNAME", "anilmittal")
+    kg_dir = Path.home() / ".kaggle"
+    kg_dir.mkdir(parents=True, exist_ok=True)
+    tok_p = kg_dir / "access_token"
+    tok_p.write_text(kg_token, encoding="utf-8")
+    tok_p.chmod(0o600)
+    cfg_p = kg_dir / "kaggle.json"
+    cfg_p.write_text(json.dumps({"username": kg_user, "key": kg_token}), encoding="utf-8")
+    cfg_p.chmod(0o600)
+    os.environ["KAGGLE_API_TOKEN"] = kg_token
+
+
+def _parse_modal_override_arg(override: str | list[str] | None) -> list[str] | None:
+    """Normalizes `--override` from argparse (`list[str]`) or `modal run` (`str`)."""
+    if override is None:
+        return None
+    if isinstance(override, list):
+        cleaned = [str(item).strip() for item in override if str(item).strip()]
+        return cleaned or None
+    s = str(override).strip()
+    if not s:
+        return None
+    if s.startswith("["):
+        parsed = json.loads(s)
+        return [str(x).strip() for x in parsed if str(x).strip()] or None
+    return [part.strip() for part in s.split(";") if part.strip()] or None
+
+
+def _resolve_modal_config_path(
+    config_path: str,
+    profile: str | None = None,
+    overrides: list[str] | None = None,
+) -> dict[str, Any]:
+    """Loads JSON training config strictly; fails fast when config_path does not exist."""
+    return load_training_config(config_path, profile=profile, overrides=overrides)
+
+
+def _sync_hardware_runtime_flags(cfg: dict[str, Any], requested_gpu: str | None = None) -> dict[str, Any]:
+    """Propagates `hardware` flags (`gradient_checkpointing`, `num_workers`, `bf16`, `gpu`) into runtime config."""
+    hw = cfg.get("hardware") or {}
+    if not isinstance(hw, dict):
+        hw = {}
+    if hw.get("gradient_checkpointing") is not None:
+        cfg.setdefault("gradient_checkpointing", bool(hw["gradient_checkpointing"]))
+    if hw.get("num_workers") is not None:
+        cfg.setdefault("stage1", {})
+        cfg["stage1"].setdefault("num_workers", int(hw["num_workers"]))
+
+    hw_bf16 = hw.get("bf16")
+    if isinstance(hw_bf16, bool):
+        cfg["bf16"] = hw_bf16
+    else:
+        cfg.pop("bf16", None)
+
+    req_gpu = requested_gpu if (requested_gpu is not None and str(requested_gpu).strip()) else hw.get("gpu")
+    if req_gpu is not None and str(req_gpu).strip():
+        cfg["requested_gpu"] = str(req_gpu).strip()
+    return cfg
+
+
+def _run_training_job(
+    config_path: str = "configs/train_qwen.json",
+    config_overrides: dict[str, Any] | None = None,
+    profile: str | None = None,
+    overrides: list[str] | None = None,
+    requested_gpu: str | None = None,
+) -> str:
+    """Shared execution helper for unified Modal training worker."""
+    from namethatllm.trainer import run_training_pipeline
+
+    cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
+    if config_overrides:
+        cfg.update(config_overrides)
+
+    cfg["input_dir"] = "/datasets"
+    out_sub = cfg.get("output_dir", "export_champion_qwen3_14b")
+    cfg["output_dir"] = str(Path("/checkpoints") / Path(out_sub).name)
+    _sync_hardware_runtime_flags(cfg, requested_gpu=requested_gpu)
+
+    if "stage1" not in cfg:
+        cfg["stage1"] = {}
+    cfg["stage1"].setdefault("batch_size", 16)
+    cfg["stage1"].setdefault("gradient_accumulation_steps", 2)
+    cfg["stage1"].setdefault("epochs", 2)
+    cfg["stage1"].setdefault("max_samples", 150000)
+
+    def _on_checkpoint(event: str, step: Any):
+        if event == "checkpoint_saved":
+            try:
+                checkpoints_volume.commit()
+                print(f"[Modal Cloud Worker] Permanently committed intermediate checkpoint ({step}) to ntl-checkpoints volume!")
+            except Exception as e:
+                print(f"[Modal Cloud Worker] Checkpoint volume commit note: {e}")
+
+    out_path = run_training_pipeline(cfg, step_callback=_on_checkpoint)
+    checkpoints_volume.commit()
+    print(f"[Modal Worker] Training successfully completed. Checkpoints committed to: {out_path}")
+    return str(out_path)
 
 
 if modal is not None:
@@ -125,12 +237,7 @@ if modal is not None:
     @app.function(
         image=data_image,
         volumes={"/datasets": datasets_volume},
-        secrets=[
-            modal.Secret.from_dict({
-                "KAGGLE_USERNAME": "anilmittal",
-                "KAGGLE_KEY": "KGAT_acf1831322ad0b003fcda339f7eb3f3e",
-            })
-        ],
+        secrets=[modal.Secret.from_name("kaggle-secret")],
         timeout=600,
     )
     def sync_cloud_datasets() -> int:
@@ -140,16 +247,7 @@ if modal is not None:
         import pandas as pd
         from pathlib import Path
 
-        kg_dir = Path.home() / ".kaggle"
-        kg_dir.mkdir(parents=True, exist_ok=True)
-        kg_token = "KGAT_acf1831322ad0b003fcda339f7eb3f3e"
-        (kg_dir / "access_token").write_text(kg_token)
-        (kg_dir / "access_token").chmod(0o600)
-        kg_file = kg_dir / "kaggle.json"
-        kg_file.write_text('{"username": "anilmittal", "key": "' + kg_token + '"}')
-        kg_file.chmod(0o600)
-        import os
-        os.environ["KAGGLE_API_TOKEN"] = kg_token
+        _configure_kaggle_auth()
 
         ds_root = Path("/datasets")
         ds_root.mkdir(parents=True, exist_ok=True)
@@ -210,12 +308,7 @@ if modal is not None:
     @app.function(
         image=data_image,
         volumes={"/checkpoints": checkpoints_volume},
-        secrets=[
-            modal.Secret.from_dict({
-                "KAGGLE_USERNAME": "anilmittal",
-                "KAGGLE_KEY": "KGAT_acf1831322ad0b003fcda339f7eb3f3e",
-            })
-        ],
+        secrets=[modal.Secret.from_name("kaggle-secret")],
         timeout=600,
     )
     def push_kaggle_dataset_worker(
@@ -234,16 +327,7 @@ if modal is not None:
             checkpoints_volume.commit()
             print("[Modal Kaggle Push] Committed volume with restored heads.")
 
-        kg_dir = Path.home() / ".kaggle"
-        kg_dir.mkdir(parents=True, exist_ok=True)
-        kg_token = "KGAT_acf1831322ad0b003fcda339f7eb3f3e"
-        (kg_dir / "access_token").write_text(kg_token)
-        (kg_dir / "access_token").chmod(0o600)
-        kg_file = kg_dir / "kaggle.json"
-        kg_file.write_text('{"username": "anilmittal", "key": "' + kg_token + '"}')
-        kg_file.chmod(0o600)
-        import os
-        os.environ["KAGGLE_API_TOKEN"] = kg_token
+        _configure_kaggle_auth()
 
         meta_p = ckpt / "dataset-metadata.json"
         if not meta_p.exists():
@@ -279,29 +363,15 @@ if modal is not None:
     @app.function(
         image=data_image,
         volumes={"/checkpoints": checkpoints_volume},
-        secrets=[
-            modal.Secret.from_dict({
-                "KAGGLE_USERNAME": "anilmittal",
-                "KAGGLE_KEY": "KGAT_acf1831322ad0b003fcda339f7eb3f3e",
-            })
-        ],
+        secrets=[modal.Secret.from_name("kaggle-secret")],
         timeout=600,
     )
     def sync_specialists_worker() -> dict[str, Any]:
         """Syncs within-family specialists from Kaggle into /checkpoints volume."""
         import subprocess
         from pathlib import Path
-        import os
 
-        kg_dir = Path.home() / ".kaggle"
-        kg_dir.mkdir(parents=True, exist_ok=True)
-        kg_token = "KGAT_acf1831322ad0b003fcda339f7eb3f3e"
-        (kg_dir / "access_token").write_text(kg_token)
-        (kg_dir / "access_token").chmod(0o600)
-        kg_file = kg_dir / "kaggle.json"
-        kg_file.write_text('{"username": "anilmittal", "key": "' + kg_token + '"}')
-        kg_file.chmod(0o600)
-        os.environ["KAGGLE_API_TOKEN"] = kg_token
+        _configure_kaggle_auth()
 
         spec_root = Path("/checkpoints/training_v14_output")
         gemini_spec_p = spec_root / "export_gemini_specialist_14b"
@@ -439,52 +509,145 @@ if modal is not None:
         },
     )
     def train_cloud_worker(
-        config_path: str = "configs/training_lora.json",
+        config_path: str = "configs/train_qwen.json",
         config_overrides: dict[str, Any] | None = None,
+        profile: str | None = None,
+        overrides: list[str] | None = None,
+        requested_gpu: str | None = None,
     ) -> str:
-        """Executes full Two-Stage training pipeline on an NVIDIA A100-80GB in Modal."""
+        """Executes full Two-Stage training pipeline on Modal GPU configured via hardware.with_options()."""
+        return _run_training_job(
+            config_path=config_path,
+            config_overrides=config_overrides,
+            profile=profile,
+            overrides=overrides,
+            requested_gpu=requested_gpu,
+        )
+
+    @app.function(
+        gpu="H100",
+        timeout=3600,
+        image=trainer_image,
+        volumes={
+            "/checkpoints": checkpoints_volume,
+            "/datasets": datasets_volume,
+        },
+    )
+    def lr_sweep_worker(
+        config_path: str = "configs/train_qwen.json",
+        profile: str | None = None,
+        overrides: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Runs 3 sequential Stage-1 LR micro-sweep trials on one H100 container and summarizes results."""
+        import gc
+        import torch
+        from namethatllm.config import LABELS
         from namethatllm.trainer import run_training_pipeline
 
-        cfg_file = Path(config_path)
-        if not cfg_file.is_absolute() and not cfg_file.exists():
-            remote_cand = Path("/root") / config_path
-            if remote_cand.exists():
-                cfg_file = remote_cand
+        base_cfg = _resolve_modal_config_path(config_path, profile=profile, overrides=overrides)
+        sweep_root = Path("/checkpoints/lr_sweep_runs")
+        sweep_root.mkdir(parents=True, exist_ok=True)
+        reports_root = sweep_root / "reports"
+        reports_root.mkdir(parents=True, exist_ok=True)
 
-        if cfg_file.exists():
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        else:
-            cfg = {}
+        trials_spec = [
+            ("lr_a", 5.0e-5, 1.5e-4, 2.0),
+            ("lr_b", 8.0e-5, 2.0e-4, 2.0),
+            ("lr_c", 1.2e-4, 2.5e-4, 2.0),
+        ]
+        results: list[dict[str, Any]] = []
+        for t_name, lr_lora, lr_head, lora_ratio in trials_spec:
+            t_cfg = copy.deepcopy(base_cfg)
+            t_cfg["name"] = f"{base_cfg.get('name', 'sweep')}_{t_name}"
+            t_cfg["input_dir"] = "/datasets"
+            t_out = sweep_root / t_name
+            t_cfg["output_dir"] = str(t_out)
+            _sync_hardware_runtime_flags(t_cfg)
+            t_cfg["eval_benchmark"] = True
+            s1 = dict(t_cfg.get("stage1", {}))
+            s1.update({
+                "enabled": True,
+                "epochs": 1,
+                "max_samples": 3600,
+                "class_quotas": {c: 200 for c in LABELS},
+                "batch_size": 16,
+                "gradient_accumulation_steps": 2,
+                "eval_batch_size": 32,
+                "warmup_steps": 15,
+                "eval_steps": 0,
+                "save_steps": 0,
+                "lr_lora": lr_lora,
+                "lr_head": lr_head,
+                "lora_plus_ratio": lora_ratio,
+            })
+            t_cfg["stage1"] = s1
+            s2 = dict(t_cfg.get("stage2", {}))
+            s2.update({"enabled": False, "check_overfitting": False})
+            t_cfg["stage2"] = s2
 
-        if config_overrides:
-            cfg.update(config_overrides)
+            print(f"[LR Sweep] Starting trial {t_name}: lr_lora={lr_lora:.1e}, lr_head={lr_head:.1e}, ratio={lora_ratio}")
+            run_training_pipeline(t_cfg)
 
-        cfg["input_dir"] = "/datasets"
-        out_sub = cfg.get("output_dir", "export_champion_qwen3_14b")
-        cfg["output_dir"] = str(Path("/checkpoints") / Path(out_sub).name)
-        cfg["bf16"] = True
+            sum_p = t_out / "reports" / "report_summary.json"
+            tel_p = t_out / "reports" / "training_telemetry.jsonl"
+            rep = json.loads(sum_p.read_text(encoding="utf-8")) if sum_p.is_file() else {}
+            s1_losses: list[float] = []
+            if tel_p.is_file():
+                for line in tel_p.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if int(rec.get("stage", 1)) == 1 and rec.get("loss") is not None:
+                        s1_losses.append(float(rec["loss"]))
 
-        # Modal A100-80GB high-throughput defaults
-        if "stage1" not in cfg:
-            cfg["stage1"] = {}
-        cfg["stage1"].setdefault("batch_size", 16)
-        cfg["stage1"].setdefault("gradient_accumulation_steps", 2)
-        cfg["stage1"].setdefault("epochs", 2)
-        cfg["stage1"].setdefault("max_samples", 150000)
+            lr_h = (rep.get("health") or {}).get("learning_rate") or {}
+            sc_h = (rep.get("health") or {}).get("speed_cost") or {}
+            hl = rep.get("headline") or {}
+            cal = rep.get("calibration") or {}
+            row = {
+                "trial": t_name,
+                "lr_lora": lr_lora,
+                "lr_head": lr_head,
+                "lora_plus_ratio": lora_ratio,
+                "max_warmup_loss": float(max(s1_losses[:15])) if s1_losses else 0.0,
+                "final_train_loss": float(sum(s1_losses[-min(5, len(s1_losses)) :]) / max(min(5, len(s1_losses)), 1)) if s1_losses else 0.0,
+                "p95_lora_gn": float(lr_h.get("p95_lora_grad_norm", 0.0)),
+                "p95_head_gn": float(lr_h.get("p95_head_grad_norm", 0.0)),
+                "mean_samples_per_sec": float((sc_h.get("stage1") or {}).get("samples_per_sec", sc_h.get("mean_samples_per_sec", 0.0))),
+                "peak_vram_gb": float(sc_h.get("peak_vram_gb", 0.0)),
+                "bench_1800_bacc": float(hl.get("plain_bacc", 0.0)),
+                "bench_1800_nll": float(cal.get("nll_raw", 0.0)),
+                "gem4_bacc": float(hl.get("gem4_bacc", 0.0)),
+                "sister_37_38_acc": float(hl.get("sister_37_38_acc", 0.0)),
+            }
+            results.append(row)
+            checkpoints_volume.commit()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-        def _on_checkpoint(event: str, step: Any):
-            if event == "checkpoint_saved":
-                try:
-                    checkpoints_volume.commit()
-                    print(f"[Modal Cloud Worker] Permanently committed intermediate checkpoint ({step}) to ntl-checkpoints volume!")
-                except Exception as e:
-                    print(f"[Modal Cloud Worker] Checkpoint volume commit note: {e}")
-
-        out_path = run_training_pipeline(cfg, step_callback=_on_checkpoint)
+        md_lines = [
+            f"# LR Micro-Sweep Summary (`{config_path}`)",
+            "",
+            "| Trial | lr_lora | lr_head | Max Warmup Loss | Final Loss | p95 LoRA GN | p95 Head GN | Samples/s | Peak VRAM | Bench BAcc | Bench NLL | Gem4 BAcc | 3.7v3.8 Acc |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for r in results:
+            md_lines.append(
+                f"| `{r['trial']}` | {r['lr_lora']:.1e} | {r['lr_head']:.1e} | {r['max_warmup_loss']:.4f} | "
+                f"{r['final_train_loss']:.4f} | {r['p95_lora_gn']:.2f} | {r['p95_head_gn']:.2f} | "
+                f"{r['mean_samples_per_sec']:.1f} | {r['peak_vram_gb']:.2f}GB | {r['bench_1800_bacc']*100:.2f}% | "
+                f"{r['bench_1800_nll']:.4f} | {r['gem4_bacc']*100:.2f}% | {r['sister_37_38_acc']*100:.2f}% |"
+            )
+        md_text = "\n".join(md_lines) + "\n"
+        payload = {"config_path": config_path, "trials": results}
+        json_text = json.dumps(payload, indent=2)
+        for target_dir in (sweep_root, reports_root):
+            (target_dir / "lr_sweep_summary.md").write_text(md_text, encoding="utf-8")
+            (target_dir / "lr_sweep_summary.json").write_text(json_text, encoding="utf-8")
         checkpoints_volume.commit()
-        print(f"[Modal Worker] Training successfully completed. Checkpoints committed to: {out_path}")
-        return str(out_path)
+        print("[LR Sweep] Summary written to /checkpoints/lr_sweep_runs/lr_sweep_summary.md")
+        return payload
 
     @app.function(
         gpu="A100-80GB:1",
@@ -494,12 +657,6 @@ if modal is not None:
             "/checkpoints": checkpoints_volume,
             "/datasets": datasets_volume,
         },
-        secrets=[
-            modal.Secret.from_dict({
-                "KAGGLE_USERNAME": "anilmittal",
-                "KAGGLE_KEY": "KGAT_acf1831322ad0b003fcda339f7eb3f3e",
-            })
-        ],
     )
     def eval_cloud_worker(
         checkpoint_dir: str = "/checkpoints/export_champion_qwen3_14b",
@@ -1431,11 +1588,15 @@ if modal is not None:
 
         model.eval()
 
-        # Step 1: Load pool and train datasets from /datasets
+        # Step 1: Load pool and train datasets from /datasets (prefer v3 > v2 > pool_120k > nlm_pool_v5)
         ds_root = Path("/datasets")
-        pool_p = ds_root / "pool_120k.parquet"
-        if not pool_p.exists():
-            pool_p = ds_root / "nlm_pool_v5.parquet"
+        pool_candidates = (
+            "clean_master_pool_v3.parquet",
+            "clean_master_pool_v2.parquet",
+            "pool_120k.parquet",
+            "nlm_pool_v5.parquet",
+        )
+        pool_p = next((ds_root / fn for fn in pool_candidates if (ds_root / fn).exists()), ds_root / "nlm_pool_v5.parquet")
         df_pool = pd.read_parquet(pool_p)
         train_p = ds_root / "train.csv"
         df_train = pd.read_csv(train_p) if train_p.exists() else None
@@ -1503,8 +1664,10 @@ if modal is not None:
         },
     )
     def train_bge_cloud_worker(
-        config_path: str = "configs/training_bge_v2.json",
+        config_path: str = "configs/train_bge.json",
         max_samples: int | None = None,
+        profile: str | None = None,
+        overrides: list[str] | None = None,
     ) -> dict[str, Any]:
         """Thin Modal cloud wrapper executing unified encoder Stage-1 LoRA training in trainer.py."""
         import os
@@ -1512,10 +1675,7 @@ if modal is not None:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         from namethatllm.trainer import run_encoder_stage1
 
-        p_cfg = next((p for p in (Path(config_path), Path("/root") / config_path, repo_root / config_path) if p.exists()), None)
-        if p_cfg is None:
-            raise FileNotFoundError(f"Training config not found: {config_path}")
-        cfg = json.loads(p_cfg.read_text(encoding="utf-8"))
+        cfg = load_training_config(config_path, profile=profile, overrides=overrides)
         if max_samples is not None:
             cfg.setdefault("stage1", {})["max_samples"] = max_samples
 
@@ -1536,14 +1696,15 @@ if modal is not None:
             "/datasets": datasets_volume,
         },
     )
-    def package_bge_cloud_worker(config_path: str = "configs/training_bge_v2.json") -> dict[str, Any]:
+    def package_bge_cloud_worker(
+        config_path: str = "configs/train_bge.json",
+        profile: str | None = None,
+        overrides: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Thin Modal cloud wrapper packaging merged FP16 encoder + Ridge heads in trainer.py."""
         from namethatllm.trainer import package_encoder_ridge_checkpoint
 
-        p_cfg = next((p for p in (Path(config_path), Path("/root") / config_path, repo_root / config_path) if p.exists()), None)
-        if p_cfg is None:
-            raise FileNotFoundError(f"Config not found: {config_path}")
-        cfg = json.loads(p_cfg.read_text(encoding="utf-8"))
+        cfg = load_training_config(config_path, profile=profile, overrides=overrides)
         res = package_encoder_ridge_checkpoint(
             cfg=cfg,
             datasets_dir=Path("/datasets"),
@@ -1624,10 +1785,15 @@ if modal is not None:
         save_preds: str,
         family: str,
         samples_per_class: int,
+        gpu: str | None = None,
+        profile: str | None = None,
+        override: str | list[str] | None = None,
     ) -> None:
         import numpy as np
         import pandas as pd
         from namethatllm.config import LAB2I
+
+        ovr_list = _parse_modal_override_arg(override)
 
         if cmd == "test":
             print(f"[Modal Launcher] Test result: {test_cloud_worker.remote()}")
@@ -1686,8 +1852,16 @@ if modal is not None:
                 pipe = res.get("pipe_results", {})
                 print(f"[Modal Launcher] {fam_name.upper()} Gate BAcc={pipe.get('best_pipe_bacc', 0.0)*100:.2f}% (gw={pipe.get('best_gate_weight', 0.0)})")
         elif cmd == "train-bge":
-            cfg_p = "configs/training_bge_v2.json" if config == "configs/training_lora.json" else config
-            res = train_bge_cloud_worker.remote(config_path=cfg_p)
+            cfg_p = "configs/train_bge.json" if config == "configs/train_qwen.json" else config
+            local_cfg = load_training_config(cfg_p, profile=profile, overrides=ovr_list)
+            hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=gpu)
+            print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
+            bound_bge = train_bge_cloud_worker.with_options(**hw_opts) if hw_opts else train_bge_cloud_worker
+            res = bound_bge.remote(
+                config_path=cfg_p,
+                profile=profile,
+                overrides=ovr_list,
+            )
             arrays = res.pop("arrays", {})
             out_json = repo_root / "reports" / "bge_v2_stage1_report.json"
             out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -1703,14 +1877,57 @@ if modal is not None:
                 )
             print(f"[Modal Launcher] Encoder Stage-1 Complete! Best Neural BAcc={res.get('best_neural_bench_bacc', 0.0)*100:.2f}%")
         elif cmd == "package-bge":
-            cfg_p = "configs/training_bge_v2.json" if config == "configs/training_lora.json" else config
-            res = package_bge_cloud_worker.remote(config_path=cfg_p)
+            cfg_p = "configs/train_bge.json" if config == "configs/train_qwen.json" else config
+            local_cfg = load_training_config(cfg_p, profile=profile, overrides=ovr_list)
+            hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=gpu)
+            print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
+            bound_pkg = package_bge_cloud_worker.with_options(**hw_opts) if hw_opts else package_bge_cloud_worker
+            res = bound_pkg.remote(
+                config_path=cfg_p,
+                profile=profile,
+                overrides=ovr_list,
+            )
             print(f"[Modal Launcher] Packaged checkpoint metrics: {res.get('metrics', {})}")
         elif cmd == "eval-bge":
             res = eval_bge_cloud_worker.remote(eval_path="/datasets/clean_benchmark_1800_rows.parquet")
             print(f"[Modal Launcher] BGE Eval Plain BAcc={res.get('bacc_plain', 0.0)*100:.2f}% | NLL={res.get('nll_plain', 0.0):.4f}")
+        elif cmd == "lr-sweep":
+            local_cfg = load_training_config(config, profile=profile, overrides=ovr_list)
+            hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=gpu)
+            print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
+            bound_sweep = lr_sweep_worker.with_options(**hw_opts) if hw_opts else lr_sweep_worker
+            payload = bound_sweep.remote(
+                config_path=config,
+                profile=profile,
+                overrides=ovr_list,
+            )
+            print(f"[Modal Launcher] LR Sweep finished ({len(payload.get('trials', []))} trials).")
+            try:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                local_sweep_dir = repo_root / "local_reports" / f"lr_sweep_{ts}"
+                local_sweep_dir.mkdir(parents=True, exist_ok=True)
+                for fname in ("lr_sweep_summary.md", "lr_sweep_summary.json"):
+                    rpath = f"lr_sweep_runs/{fname}"
+                    (local_sweep_dir / fname).write_bytes(b"".join(checkpoints_volume.read_file(rpath)))
+                print(f"[Modal Launcher] Open LR sweep summary at: {local_sweep_dir / 'lr_sweep_summary.md'}")
+            except Exception as e:
+                print(
+                    f"[Modal Sync Warning] Could not auto-download LR sweep summary ({e}). "
+                    "Re-run with: python scripts/modal_trainer.py --sync-reports-only /checkpoints/lr_sweep_runs"
+                )
         else:
-            remote_out = str(train_cloud_worker.remote(config_path=config))
+            local_cfg = load_training_config(config, profile=profile, overrides=ovr_list)
+            hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=gpu)
+            print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
+            bound_worker = train_cloud_worker.with_options(**hw_opts) if hw_opts else train_cloud_worker
+            call_kwargs: dict[str, Any] = {
+                "config_path": config,
+                "profile": profile,
+                "overrides": ovr_list,
+            }
+            if gpu is not None and hw_opts.get("gpu"):
+                call_kwargs["requested_gpu"] = hw_opts["gpu"]
+            remote_out = str(bound_worker.remote(**call_kwargs))
             print(f"[Modal Launcher] Cloud training finished: {remote_out}")
             try:
                 local_rep_dir = download_run_reports(remote_out, volume=checkpoints_volume)
@@ -1724,15 +1941,21 @@ if modal is not None:
     @app.local_entrypoint()
     def main(
         mode: str = "run",
-        config: str = "configs/training_lora.json",
+        config: str = "configs/train_qwen.json",
         backbone: str = "Qwen/Qwen2.5-0.5B",
         eval_data: str = "local_data/clean_benchmark_1800_rows.parquet",
         save_preds: str = "local_data/clean_benchmark_1800_predictions.npz",
         family: str = "glm",
         samples_per_class: int = 0,
+        gpu: str | None = None,
+        profile: str | None = None,
+        override: str | None = None,
     ):
         """Entrypoint for Modal CLI dispatch."""
-        _dispatch_modal_command(mode, config, backbone, eval_data, save_preds, family, samples_per_class)
+        _dispatch_modal_command(
+            mode, config, backbone, eval_data, save_preds, family, samples_per_class,
+            gpu=gpu, profile=profile, override=override,
+        )
 
 
 if __name__ == "__main__":
@@ -1743,11 +1966,14 @@ if __name__ == "__main__":
         "cmd",
         nargs="?",
         default="run",
-        choices=["run", "smoke", "test", "sync", "eval", "reexport", "push-dataset", "train-gemini-gate", "train-family-gate", "train-bge", "package-bge", "eval-bge"],
+        choices=["run", "lr-sweep", "smoke", "test", "sync", "eval", "reexport", "push-dataset", "train-gemini-gate", "train-family-gate", "train-bge", "package-bge", "eval-bge"],
     )
     parser.add_argument("--family", default="all", choices=["all", "glm", "gpt", "claude", "gemini"])
     parser.add_argument("--samples-per-class", type=int, default=0)
-    parser.add_argument("--config", default="configs/training_lora.json")
+    parser.add_argument("--config", default="configs/train_qwen.json")
+    parser.add_argument("--profile", default=None, help="Named profile inside profiled config JSON")
+    parser.add_argument("--override", nargs="*", default=None, help="Dot-path key=value config overrides")
+    parser.add_argument("--gpu", default=None, help="Optional Modal GPU override (e.g. H100, A100-80GB, L40S)")
     parser.add_argument("--backbone", default="Qwen/Qwen2.5-0.5B")
     parser.add_argument("--eval-data", default="local_data/clean_benchmark_1800_rows.parquet")
     parser.add_argument("--save-preds", default="local_data/clean_benchmark_1800_predictions.npz")
@@ -1770,9 +1996,32 @@ if __name__ == "__main__":
         sys.exit(0)
 
     if args.spawn:
-        call = modal.Function.from_name("ntl-inhouse-trainer", "train_cloud_worker").spawn(config_path=args.config)
-        print(f"[Modal] Spawned detached training task on A100 GPU! Call ID: {call.object_id}")
+        local_cfg = load_training_config(args.config, profile=args.profile, overrides=args.override)
+        hw_opts = extract_modal_hardware_options(local_cfg, cli_gpu=args.gpu)
+        print(f"[Modal Launcher] Dispatching with hardware options: {hw_opts}")
+        base_worker = modal.Function.from_name("ntl-inhouse-trainer", "train_cloud_worker")
+        bound_worker = base_worker.with_options(**hw_opts) if hw_opts else base_worker
+        spawn_kwargs: dict[str, Any] = {
+            "config_path": args.config,
+            "profile": args.profile,
+            "overrides": args.override,
+        }
+        if args.gpu is not None and hw_opts.get("gpu"):
+            spawn_kwargs["requested_gpu"] = hw_opts["gpu"]
+        call = bound_worker.spawn(**spawn_kwargs)
+        print(f"[Modal] Spawned detached training task on {hw_opts.get('gpu', 'default')} GPU! Call ID: {call.object_id}")
         sys.exit(0)
 
     with modal.enable_output(), app.run():
-        _dispatch_modal_command(args.cmd, args.config, args.backbone, args.eval_data, args.save_preds, args.family, args.samples_per_class)
+        _dispatch_modal_command(
+            args.cmd,
+            args.config,
+            args.backbone,
+            args.eval_data,
+            args.save_preds,
+            args.family,
+            args.samples_per_class,
+            gpu=args.gpu,
+            profile=args.profile,
+            override=args.override,
+        )

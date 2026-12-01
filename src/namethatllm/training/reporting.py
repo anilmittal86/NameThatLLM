@@ -596,18 +596,50 @@ def audit_exported_checkpoint(
     }
 
 
-def _estimate_hourly_rate_usd(gpu_name: str, vram_gb: float, gpu_count: int) -> tuple[float, str]:
+def _lookup_gpu_hourly_rate_usd(gpu_name: str, vram_gb: float, gpu_count: int) -> tuple[float, str]:
     name_u = str(gpu_name).upper()
     cnt = max(int(gpu_count), 1)
+    if "B200" in name_u:
+        return 6.25 * cnt, "$6.25/hr/GPU GPU-only base rate (B200, excl. CPU/RAM)"
+    if "H200" in name_u:
+        return 4.54 * cnt, "$4.54/hr/GPU GPU-only base rate (H200, excl. CPU/RAM)"
+    if "H100" in name_u:
+        return 3.95 * cnt, "$3.95/hr/GPU GPU-only base rate (H100, excl. CPU/RAM)"
     if "A100" in name_u:
+        if "40" in name_u:
+            return 2.10 * cnt, "$2.10/hr/GPU GPU-only base rate (A100-40GB, excl. CPU/RAM)"
         if "80" in name_u or vram_gb >= 70.0:
             return 2.50 * cnt, "$2.50/hr/GPU GPU-only base rate (A100-80GB, excl. CPU/RAM)"
         return 2.10 * cnt, "$2.10/hr/GPU GPU-only base rate (A100-40GB, excl. CPU/RAM)"
+    if "L40S" in name_u:
+        return 1.95 * cnt, "$1.95/hr/GPU GPU-only base rate (L40S, excl. CPU/RAM)"
+    if "A10" in name_u:
+        return 1.10 * cnt, "$1.10/hr/GPU GPU-only base rate (A10, excl. CPU/RAM)"
+    if "L4" in name_u:
+        return 0.80 * cnt, "$0.80/hr/GPU GPU-only base rate (L4, excl. CPU/RAM)"
     if "T4" in name_u:
         return 0.59 * cnt, "$0.59/hr/GPU GPU-only base rate (T4, excl. CPU/RAM)"
     if "CPU" in name_u or cnt == 0:
         return 0.0, "CPU ($0.00/hr)"
     return 0.0, f"Unmapped GPU ({gpu_name})"
+
+
+def _estimate_hourly_rate_usd(
+    gpu_name: str,
+    vram_gb: float,
+    gpu_count: int,
+    requested_gpu: str | None = None,
+) -> tuple[float, str]:
+    """Resolves hourly Modal rate, preferring `requested_gpu` when provided and flagging tier upgrades."""
+    req_clean = str(requested_gpu).strip() if requested_gpu is not None else ""
+    if req_clean:
+        req_rate, req_label = _lookup_gpu_hourly_rate_usd(req_clean, vram_gb, gpu_count)
+        act_rate, _ = _lookup_gpu_hourly_rate_usd(gpu_name, vram_gb, gpu_count)
+        if req_rate > 0.0:
+            if abs(req_rate - act_rate) > 1e-6:
+                return req_rate, f"{req_label} (billed at requested tier)"
+            return req_rate, req_label
+    return _lookup_gpu_hourly_rate_usd(gpu_name, vram_gb, gpu_count)
 
 
 def _family_block_boundaries(class_labels: list[str]) -> list[float]:
@@ -832,6 +864,44 @@ def _compute_feature_geometry(
     }
 
 
+def _stage_total_count(rows: list[dict[str, Any]], key: str, rate_key: str) -> float | None:
+    pts = [
+        (r, float(r[key]))
+        for r in rows
+        if r.get(key) is not None and math.isfinite(float(r[key]))
+    ]
+    if not pts:
+        return None
+    segments: list[list[tuple[dict[str, Any], float]]] = [[pts[0]]]
+    for item in pts[1:]:
+        if item[1] < segments[-1][-1][1]:
+            segments.append([item])
+        else:
+            segments[-1].append(item)
+
+    total = 0.0
+    for seg in segments:
+        if len(seg) == 1:
+            r0, v0 = seg[0]
+            if r0.get(rate_key) is not None and r0.get("step_sec") is not None:
+                step_est = max(0.0, float(r0[rate_key]) * float(r0["step_sec"]))
+                total += step_est if step_est > 0.0 and v0 > 1.5 * step_est else max(v0, 0.0)
+            else:
+                total += max(v0, 0.0)
+            continue
+        span = seg[-1][1] - seg[0][1]
+        avg_inc = span / float(len(seg) - 1)
+        r0, v0 = seg[0]
+        first_est = 0.0
+        if r0.get(rate_key) is not None and r0.get("step_sec") is not None:
+            first_est = max(0.0, float(r0[rate_key]) * float(r0["step_sec"]))
+        if v0 <= max(1.5 * max(avg_inc, first_est), 1.0):
+            total += max(seg[-1][1], 0.0)
+        else:
+            total += span + (first_est if first_est > 0.0 else avg_inc)
+    return total
+
+
 def _stage_speed_stats(rows: list[dict[str, Any]], explicit_sec: Any = None) -> dict[str, Any]:
     sps = [float(r["samples_per_sec"]) for r in rows if r.get("samples_per_sec") is not None]
     tps = [float(r["tokens_per_sec"]) for r in rows if r.get("tokens_per_sec") is not None]
@@ -839,10 +909,15 @@ def _stage_speed_stats(rows: list[dict[str, Any]], explicit_sec: Any = None) -> 
     step_sum = float(sum(sec))
     exp_val = float(explicit_sec) if explicit_sec is not None else 0.0
     wall_sec = exp_val if exp_val > 0.0 else step_sum
+    denom_sec = step_sum if step_sum > 0.0 else wall_sec
+    tot_samples = _stage_total_count(rows, "samples_seen", "samples_per_sec")
+    tot_tokens = _stage_total_count(rows, "tokens_seen", "tokens_per_sec")
+    mean_sps = (tot_samples / denom_sec) if (tot_samples is not None and denom_sec > 0.0) else (float(np.mean(sps)) if sps else 0.0)
+    mean_tps = (tot_tokens / denom_sec) if (tot_tokens is not None and denom_sec > 0.0) else (float(np.mean(tps)) if tps else 0.0)
     return {
         "steps": int(len(rows)),
-        "samples_per_sec": float(np.mean(sps)) if sps else 0.0,
-        "tokens_per_sec": float(np.mean(tps)) if tps else 0.0,
+        "samples_per_sec": float(mean_sps),
+        "tokens_per_sec": float(mean_tps),
         "step_sec": float(np.mean(sec)) if sec else 0.0,
         "wall_sec": wall_sec,
         "wall_min": wall_sec / 60.0,
@@ -955,22 +1030,26 @@ def _evaluate_run_health(
     s1_speed = _stage_speed_stats(s1_steps, model_context.get("stage1_sec"))
     s2_speed = _stage_speed_stats(s2_steps, model_context.get("stage2_sec"))
     overall_steps = list(step_telemetry) if step_telemetry else list(all_steps)
-    overall_sps = [float(r["samples_per_sec"]) for r in overall_steps if r.get("samples_per_sec") is not None]
-    overall_tps = [float(r["tokens_per_sec"]) for r in overall_steps if r.get("tokens_per_sec") is not None]
-    overall_sec = [float(r["step_sec"]) for r in overall_steps if r.get("step_sec") is not None]
+    overall_speed = _stage_speed_stats(overall_steps)
     peak_vram = max((float(r.get("vram_peak_gb", 0.0)) for r in step_telemetry), default=0.0)
-    mean_sps = s1_speed["samples_per_sec"] if s1_steps else (float(np.mean(overall_sps)) if overall_sps else 0.0)
-    mean_tps = s1_speed["tokens_per_sec"] if s1_steps else (float(np.mean(overall_tps)) if overall_tps else 0.0)
-    mean_sec_step = s1_speed["step_sec"] if s1_steps else (float(np.mean(overall_sec)) if overall_sec else 0.0)
+    mean_sps = s1_speed["samples_per_sec"] if s1_steps else overall_speed["samples_per_sec"]
+    mean_tps = s1_speed["tokens_per_sec"] if s1_steps else overall_speed["tokens_per_sec"]
+    mean_sec_step = s1_speed["step_sec"] if s1_steps else overall_speed["step_sec"]
     train_sum_sec = s1_speed["wall_sec"] + s2_speed["wall_sec"]
     total_wall_sec = float(model_context.get("total_wall_sec") or train_sum_sec)
     overhead_sec = max(0.0, total_wall_sec - train_sum_sec)
     gpu_name = str(model_context.get("gpu_name", "CPU")).replace("|", "/")
+    requested_gpu = model_context.get("requested_gpu")
     gpu_count = int(model_context.get("gpu_count", 0))
     total_vram_gb = float(model_context.get("total_vram_gb", 0.0))
-    hourly_usd, rate_label = _estimate_hourly_rate_usd(gpu_name, total_vram_gb, gpu_count)
+    hourly_usd, rate_label = _estimate_hourly_rate_usd(
+        gpu_name, total_vram_gb, gpu_count, requested_gpu=requested_gpu
+    )
     est_cost_usd = (total_wall_sec / 3600.0) * hourly_usd
     speed_status = "PASS" if total_opt > 0 else "WARN"
+    gpu_disp = f"{gpu_name}x{gpu_count}"
+    if "(billed at requested tier)" in rate_label and requested_gpu:
+        gpu_disp = f"{gpu_disp} (billed at requested tier: {requested_gpu})"
     s2_summary = (
         f"S2={s2_speed['samples_per_sec']:.1f} samples/s ({s2_speed['wall_min']:.1f}m); "
         if s2_steps
@@ -980,7 +1059,7 @@ def _evaluate_run_health(
         f"S1={s1_speed['samples_per_sec']:.1f} samples/s, {s1_speed['tokens_per_sec']:.0f} tok/s, "
         f"{s1_speed['step_sec']:.2f}s/step ({s1_speed['wall_min']:.1f}m); "
         f"{s2_summary}"
-        f"GPU={gpu_name}x{gpu_count}, PeakVRAM={peak_vram:.2f}GB, "
+        f"GPU={gpu_disp}, PeakVRAM={peak_vram:.2f}GB, "
         f"Wall={total_wall_sec/60.0:.1f}m (Eval/IO {overhead_sec/60.0:.1f}m), EstCost=${est_cost_usd:.2f}"
     )
 
@@ -1721,6 +1800,7 @@ def generate_run_reports(
         s2_eff_str = f"{mod_ctx.get('s2_eff_batch', 'auto')} (accum={s2_accum_g} groups, micro_bs={s2_micro_bs})"
     s1_supcon = mod_ctx.get("s1_supcon_weight") if mod_ctx.get("s1_supcon_weight") is not None else s1_cfg.get("supcon_weight", 0.0)
     s2_supcon = mod_ctx.get("s2_supcon_weight") if mod_ctx.get("s2_supcon_weight") is not None else s2_cfg.get("supcon_weight", train_cfg.get("supcon_weight", 0.2))
+    s1_logit_tau = mod_ctx.get("s1_logit_adjust_tau") if mod_ctx.get("s1_logit_adjust_tau") is not None else s1_cfg.get("logit_adjust_tau", 0.0)
 
     r2_lines = [
         f"# 02 Model & Feature Geometry Report - `{run_name}`",
@@ -1737,7 +1817,7 @@ def generate_run_reports(
         f"| Precision / Attention / Scaler | `{mod_ctx.get('compute_dtype', 'unknown')}` / FlashAttn-2=`{mod_ctx.get('flash_attn', False)}` / Scaler=`{mod_ctx.get('scaler_type', 'None')}` |",
         f"| Stage 1 Setup | `lr_lora={s1_cfg.get('lr_lora', 1.5e-4)}`, `lr_head={s1_cfg.get('lr_head', 8e-4)}`, `lora_plus={s1_cfg.get('lora_plus_ratio', 2.5)}`, `warmup={s1_cfg.get('warmup_steps', 65)}`, opt_steps=`{s1_opt_cnt}`, eff_bs=`{mod_ctx.get('s1_eff_batch', 'auto')}`, samples_seen=`{s1_seen:,}` |",
         f"| Stage 2 Setup | `lr_lora={s2_cfg.get('lr_lora', 1.2e-5)}`, `lr_head={s2_cfg.get('lr_head', 1.5e-4)}`, `lora_plus={s2_cfg.get('lora_plus_ratio', 2.5)}`, `warmup={s2_cfg.get('warmup_steps', 15)}`, opt_steps=`{s2_opt_cnt}`, eff_bs=`{s2_eff_str}`, samples_seen=`{s2_seen:,}` |",
-        f"| Loss Spec | `family_margin={train_cfg.get('family_margin', 0.35)}`, `boost_hard_sisters={train_cfg.get('boost_hard_sisters', True)}`, `label_smoothing={s1_cfg.get('label_smoothing', 0.05)}/{s2_cfg.get('label_smoothing', 0.05)}`, `supcon={s1_supcon}/{s2_supcon}`, `centered_weight={s2_cfg.get('centered_weight', 0.5)}` |",
+        f"| Loss Spec | `family_margin={train_cfg.get('family_margin', 0.35)}`, `boost_hard_sisters={train_cfg.get('boost_hard_sisters', True)}`, `label_smoothing={s1_cfg.get('label_smoothing', 0.05)}/{s2_cfg.get('label_smoothing', 0.05)}`, `supcon={s1_supcon}/{s2_supcon}`, `logit_adjust_tau={s1_logit_tau}`, `centered_weight={s2_cfg.get('centered_weight', 0.5)}` |",
         f"| Heads & Post-SWA | `plain_head` + `centered_head`, `5-branch MSD`, `SWA={s2_cfg.get('swa', True)}`, Ridge weights=`plain:{s2_cfg.get('plain_ridge_weight', 0.0)} / centered:{s2_cfg.get('centered_ridge_weight', 0.0)}` |",
         "",
         "## 2. Feature & Normalization Audit (Bench-1800 `Z_eval`)",
@@ -1898,6 +1978,26 @@ def generate_run_reports(
         f"| Zero-Recall Classes | {len(m_plain.get('zero_recall_classes', []))} |",
         f"| Stage 2 OOF 5-Fold Ridge Sinkhorn BAcc / Ridge Fit Gap | {float(oof_rep.get('oof_sink_bacc', 0.0))*100:.2f}% / {float(oof_rep.get('overfit_gap', 0.0))*100:+.2f}% |",
         "",
+    ]
+    ms_by_tag = {str(m.get("tag", "")): m for m in milestones}
+    s1_end_m = ms_by_tag.get("S1_End_Full")
+    s2_fin_m = ms_by_tag.get("S2_Final_Plain")
+    if s1_end_m is not None and s2_fin_m is not None:
+        dbacc = (float(s2_fin_m.get("bacc", 0.0)) - float(s1_end_m.get("bacc", 0.0))) * 100.0
+        dnll = float(s2_fin_m.get("nll", 0.0)) - float(s1_end_m.get("nll", 0.0))
+        dgem = (float(s2_fin_m.get("gem_within_bacc", 0.0)) - float(s1_end_m.get("gem_within_bacc", 0.0))) * 100.0
+        dsis = (float(s2_fin_m.get("sister_37_38_acc", 0.0)) - float(s1_end_m.get("sister_37_38_acc", 0.0))) * 100.0
+        r3_lines.extend([
+            (
+                f"* **Stage 1 End vs. Stage 2 Final Delta (`S1_End_Full` -> `S2_Final_Plain`):** "
+                f"BAcc `{float(s1_end_m.get('bacc', 0.0))*100:.2f}% -> {float(s2_fin_m.get('bacc', 0.0))*100:.2f}%` (`{dbacc:+.2f}%`), "
+                f"NLL `{float(s1_end_m.get('nll', 0.0)):.4f} -> {float(s2_fin_m.get('nll', 0.0)):.4f}` (`{dnll:+.4f}`), "
+                f"Gem4 `{float(s1_end_m.get('gem_within_bacc', 0.0))*100:.2f}% -> {float(s2_fin_m.get('gem_within_bacc', 0.0))*100:.2f}%` (`{dgem:+.2f}%`), "
+                f"3.7v3.8 `{float(s1_end_m.get('sister_37_38_acc', 0.0))*100:.2f}% -> {float(s2_fin_m.get('sister_37_38_acc', 0.0))*100:.2f}%` (`{dsis:+.2f}%`)"
+            ),
+            "",
+        ])
+    r3_lines.extend([
         "### Logits & Probability Calibration",
         "",
         f"* **Logit Stats:** mean=`{cal['logit_mean']:.4f}`, global std=`{cal['logit_global_std']:.4f}`, per-sample std=`{cal['logit_sample_std']:.4f}`",
@@ -1909,7 +2009,7 @@ def generate_run_reports(
         "",
         "| # | Class | True N | Pred N | Pred Bias | Precision | Recall | F1 | Top Confusion Sink |",
         "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ]
+    ])
     for r in per_class_rows:
         r3_lines.append(
             f"| {r['idx']} | `{r['model']}` | {r['true']} | {r['preds']} | {r['bias']:.2f}x | "

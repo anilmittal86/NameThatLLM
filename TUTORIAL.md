@@ -642,10 +642,10 @@ modal run scripts/modal_trainer.py --mode sync
 modal run scripts/modal_trainer.py --mode smoke
 
 # 3. Launch full 18-class champion training in detached cloud mode:
-modal run --detach scripts/modal_trainer.py --mode run --config configs/training_lora.json
+modal run --detach scripts/modal_trainer.py --mode run --config configs/train_qwen.json --profile modal_160k
 
 # 4. Launch sequential Family Specialists training (GPT, Gemini, GLM):
-modal run --detach scripts/modal_trainer.py --mode run --config configs/training_specialists.json
+modal run --detach scripts/modal_trainer.py --mode run --config configs/phase3_specialists.json
 
 # 5. Re-export heads with Path A Centered & Scaled Bias:
 modal run scripts/modal_trainer.py::reexport_heads_cli --export-dir checkpoints/export_champion_qwen3_14b

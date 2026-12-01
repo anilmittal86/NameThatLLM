@@ -247,7 +247,7 @@ _FOLD_PRIORITY_RULES = (
 
 def _classify_inhouse_checkpoint(ckpt_dir: Path, p_str: str) -> Optional[str]:
     """Routes in-house fine-tuned checkpoints using dim/keep/backbone metadata."""
-    if any(skip in p_str for skip in ("family_gate", "/gate", "\\gate", "stage1_best", "stage1_last")):
+    if any(skip in p_str for skip in ("family_gate", "/gate", "\\gate", "stage1_best", "stage1_last", "stage1_end")):
         return None
     if any(tok in p_str for tok in ("bge_m3", "bge-m3", "bgem3")):
         return "bge_m3"
