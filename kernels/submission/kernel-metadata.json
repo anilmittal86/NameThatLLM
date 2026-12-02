@@ -20,6 +20,7 @@
     "dhruvtibarewal/nlm-l24-adapters-v5",
     "dhruvtibarewal/nlm-matched-clean",
     "anilmittal/ntl-inhouse-two-stage-lora24",
+    "anilmittal/ntl-inhouse-qwen3-14b-v2-s1best-s2frozen",
     "anilmittal/ntl-bge-m3-v2-multilayer-lora"
   ],
   "competition_sources": [

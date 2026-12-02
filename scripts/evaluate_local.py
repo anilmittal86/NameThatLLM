@@ -63,6 +63,7 @@ CANONICAL_NAME_MAP: dict[str, str] = {
     "LinearSVC (4-View)": "svc_4view",
     "Lexical Comp (5-View)": "lexical_5v",
     "Qwen3-14B Part-2": "qwen3_14b_p2",
+    "Qwen3-14B-v2": "qwen3_14b_inhouse_v2",
     "Qwen3-14B In-House": "qwen3_14b_inhouse",
     "DeBERTa-v3-Large": "deberta_p2",
     "DeBERTa-InHouse": "deberta_inhouse",
@@ -723,7 +724,7 @@ def print_per_class_accuracy_table(
     if len(y_true) < 18 or len(models) == 0:
         return pd.DataFrame()
 
-    canonical_order = ["bge_m3", "qwen3_14b_inhouse", "qwen3_8b_v5", "qwen3_14b_ts", "qwen3_14b_p2", "svc_4view"]
+    canonical_order = ["bge_m3", "qwen3_14b_inhouse_v2", "qwen3_14b_inhouse", "qwen3_8b_v5", "deberta_p2", "qwen3_14b_ts", "qwen3_14b_p2", "svc_4view"]
 
     def model_sort_key(m):
         n = m["name"]
@@ -2232,16 +2233,21 @@ Attribution performance across varying prompt grouping densities:
 def calibrate_ensemble_from_cache(
     cache_path: Path,
     bge_preds_path: Path | None = None,
+    v2_preds_path: Path | None = None,
     config_path: Path = Path("configs/production_ensemble.json"),
     lam: float = 0.20,
     clip_min: float = 1e-4,
     sinkhorn_alpha: float = 0.50,
+    v2_twin_ratio: float = 0.15,
+    use_claude_gate: bool = False,
+    active_names: list[str] | None = None,
     auto_prune: bool = False,
     lock_config: bool = False,
 ) -> dict[str, Any]:
-    """Run 5-fold GroupKFold L-BFGS pooling (with optional BGE-M3 v2 stream & config locking)."""
-    from sklearn.metrics import balanced_accuracy_score
+    """Run 5-fold GroupKFold L-BFGS pooling (with BGE-M3 v2 + Qwen3-14B-v2 group-centered streams & config locking)."""
+    from sklearn.metrics import balanced_accuracy_score, log_loss
     from namethatllm.ablation import auto_prune_and_fit_lbfgs, fit_lbfgs_log_linear_pooling, pool_calibrated_log_probs
+    from namethatllm.pipeline import load_bge_v2_blend_logits, load_v2_multires_log_probs
 
     with np.load(cache_path, allow_pickle=True) as cache:
         y_unseen = cache["y_unseen"].astype(int)
@@ -2253,43 +2259,57 @@ def calibrate_ensemble_from_cache(
         lp_by_name = {name: cache[f"m_{i}_unseen_lp"].astype(np.float64) for i, name in enumerate(all_names)}
 
     if bge_preds_path is not None and bge_preds_path.exists():
-        with np.load(bge_preds_path, allow_pickle=True) as z:
-            if "y_bench" in z and not np.array_equal(y_unseen, z["y_bench"]):
-                raise ValueError("Benchmark label mismatch between cache and BGE-M3 v2 predictions.")
-            ln = z["bench_neural_logits"].astype(np.float64)
-            lr = z["bench_ridge_logits"].astype(np.float64)
-        lp_by_name["BGE-M3-v2"] = 0.35 * ln + 0.65 * (lr - lr.mean()) * (ln.std() / max(float(lr.std()), 1e-12))
+        lp_by_name["BGE-M3-v2"] = load_bge_v2_blend_logits(bge_preds_path, y_expected=y_unseen)
+    if v2_preds_path is not None and v2_preds_path.exists():
+        lp_by_name["Qwen3-14B-v2"] = load_v2_multires_log_probs(
+            v2_preds_path, twin_ratio=v2_twin_ratio, y_expected=y_unseen
+        )
 
+    eff_spec = spec_logits if use_claude_gate else None
     if auto_prune:
-        cands = [n for n in lp_by_name if n != "Qwen3-8B Claude Head"]
+        cands = active_names if active_names is not None else [n for n in lp_by_name if n != "Qwen3-8B Claude Head"]
+        cands = [n for n in cands if n in lp_by_name]
         fit_res, dropped = auto_prune_and_fit_lbfgs(
             [lp_by_name[n] for n in cands], y_unseen, groups, cands,
-            spec_logits=spec_logits, claude_classes=claude_classes, clip_min=clip_min, sinkhorn_alpha=sinkhorn_alpha,
+            spec_logits=eff_spec, claude_classes=claude_classes, clip_min=clip_min, sinkhorn_alpha=sinkhorn_alpha,
         )
         print(f"[Calibrate] Auto-pruned {len(dropped)} models: {dropped}")
     else:
         cfg_cur = load_config(config_path)
-        active = [n for n in cfg_cur.get("model_names", list(lp_by_name)) if n in lp_by_name]
+        base_names = active_names if active_names is not None else cfg_cur.get("model_names", list(lp_by_name))
+        active = [n for n in base_names if n in lp_by_name]
         fit_res = fit_lbfgs_log_linear_pooling(
             [lp_by_name[n] for n in active], y_unseen, groups, active,
-            spec_logits=spec_logits, claude_classes=claude_classes, lam=lam, clip_min=clip_min, sinkhorn_alpha=sinkhorn_alpha,
+            spec_logits=eff_spec, claude_classes=claude_classes, lam=lam, clip_min=clip_min, sinkhorn_alpha=sinkhorn_alpha,
         )
 
     m_names = fit_res["model_names"]
     P_cal = pool_calibrated_log_probs(
         [lp_by_name[n] for n in m_names], m_names, fit_res["mean_T_m"], fit_res["mean_w_m"], fit_res["mean_T_global"], clip_min=clip_min
     )
-    gw = round(float(fit_res["mean_gw"]), 4)
+    gw = round(float(fit_res["mean_gw"]), 4) if use_claude_gate else 0.0
+    P_dsk = damped_sinkhorn(P_cal, alpha=sinkhorn_alpha)
+    b_dsk = float(balanced_accuracy_score(y_unseen, P_dsk.argmax(axis=1)))
+    nll_dsk = float(log_loss(y_unseen, P_dsk))
+    P_pipe = P_cal
     if spec_logits is not None and gw > 0.0:
-        P_cal = apply_claude_specialist_gate(P_mix=P_cal, R_main=P_cal, claude_spec_logits=spec_logits, claude_classes=claude_classes, gate_weight=gw)
-    if unseen_texts is not None and len(unseen_texts) == len(P_cal):
-        P_cal = apply_unified_handwriting_shield(P_mix=P_cal, test_texts=unseen_texts, curly_quote_multiplier=float(np.exp(-1.0)))
-    b_full = float(balanced_accuracy_score(y_unseen, damped_sinkhorn(P_cal, alpha=sinkhorn_alpha).argmax(axis=1)))
-    print(f"[Calibrate] M={len(m_names)} OOF Raw={fit_res['oof_bacc_raw']:.4f} (NLL={fit_res['oof_nll_raw']:.4f}) | +Curly+Claude+Sink={b_full:.4f} | gw={gw:.4f}")
+        P_pipe = apply_claude_specialist_gate(P_mix=P_pipe, R_main=P_pipe, claude_spec_logits=spec_logits, claude_classes=claude_classes, gate_weight=gw)
+    if unseen_texts is not None and len(unseen_texts) == len(P_pipe):
+        P_pipe = apply_unified_handwriting_shield(P_mix=P_pipe, test_texts=unseen_texts, curly_quote_multiplier=float(np.exp(-1.0)))
+    P_full = damped_sinkhorn(P_pipe, alpha=sinkhorn_alpha)
+    b_full = float(balanced_accuracy_score(y_unseen, P_full.argmax(axis=1)))
+    gem_mask = np.isin(y_unseen, [LAB2I[c] for c in ("gemini-3.1-pro-preview", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")])
+    gem4_dsk = float((P_dsk[gem_mask].argmax(axis=1) == y_unseen[gem_mask]).mean()) if gem_mask.any() else 0.0
+    print(f"[Calibrate] M={len(m_names)} OOF Raw={fit_res['oof_bacc_raw']:.4f} (NLL={fit_res['oof_nll_raw']:.4f}) OOF Sink={fit_res['oof_bacc_sink']:.4f} | Locked Dsk={b_dsk:.4f} (NLL={nll_dsk:.4f}, Gem4={gem4_dsk:.4f}) | +Curly+Dsk={b_full:.4f} | gw={gw:.4f}")
 
     if lock_config and config_path.exists():
         prod_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        non_ckpt_keys = {"svc_4view", "lexical_5v", "wpca_dp", "spectral_bank"}
+        ckpts_locked = [CANONICAL_NAME_MAP.get(n, n) for n in m_names if CANONICAL_NAME_MAP.get(n, n) not in non_ckpt_keys]
+        if gw > 0.0 and "qwen3_8b_claude" not in ckpts_locked:
+            ckpts_locked.append("qwen3_8b_claude")
         prod_cfg.update({
+            "checkpoints": ckpts_locked,
             "models": {CANONICAL_NAME_MAP.get(n, n): float(fit_res["mean_w_m"][n]) for n in m_names},
             "model_names": list(m_names),
             "mean_T_m": {n: float(fit_res["mean_T_m"][n]) for n in m_names},
@@ -2298,6 +2318,16 @@ def calibrate_ensemble_from_cache(
             "mean_gw": gw,
             "clip_min": float(clip_min),
             "lambda_reg": float(fit_res["lam"]),
+            "twin_ratios": {"qwen3_14b_inhouse_v2": float(v2_twin_ratio)} if "Qwen3-14B-v2" in m_names else prod_cfg.get("twin_ratios", {}),
+            "oof_metrics": {
+                "raw_bacc": float(fit_res["oof_bacc_raw"]),
+                "raw_nll": float(fit_res["oof_nll_raw"]),
+                "damped_sinkhorn_bacc": float(fit_res["oof_bacc_sink"]),
+                "locked_damped_sinkhorn_bacc": b_dsk,
+                "locked_damped_sinkhorn_nll": nll_dsk,
+                "curly_shield_sinkhorn_bacc": b_full,
+                "gem4_bacc": gem4_dsk,
+            },
         })
         prod_cfg.setdefault("postprocess", {})["claude_specialist_weight"] = gw
         config_path.write_text(json.dumps(prod_cfg, indent=2) + "\n", encoding="utf-8")
@@ -2358,6 +2388,10 @@ def main():
         help="Path to agent brain artifact directory for publishing reports.",
     )
     parser.add_argument("--bge-preds", type=str, default="reports/bge_v2_stage1_preds.npz", help="Optional BGE-M3 v2 stage-1 predictions npz for --mode calibrate.")
+    parser.add_argument("--v2-preds", type=str, default="local_data/qwen3_14b_v2_s1best_s2frozen_bench1800_preds.npz", help="Optional Qwen3-14B-v2 predictions npz for --mode calibrate.")
+    parser.add_argument("--v2-twin-ratio", type=float, default=0.15, help="Centered-head blend ratio on active prompt groups for Qwen3-14B-v2 (default: 0.15).")
+    parser.add_argument("--enable-claude-gate", action="store_true", help="Enable nested Claude specialist gate fitting inside --mode calibrate.")
+    parser.add_argument("--models", nargs="+", default=None, help="Optional explicit list of display model names to pool in --mode calibrate.")
     parser.add_argument("--lam", type=float, default=0.20, help="L2 simplex pooling regularization for --mode calibrate.")
     parser.add_argument("--auto-prune", action="store_true", help="Run automated OOF backward pruning in --mode calibrate.")
     parser.add_argument("--lock-config", action="store_true", help="Write calibrated pooling parameters to --config in --mode calibrate.")
@@ -2427,8 +2461,12 @@ def main():
         calibrate_ensemble_from_cache(
             cache_path=Path(args.cache_file),
             bge_preds_path=Path(args.bge_preds) if args.bge_preds else None,
+            v2_preds_path=Path(args.v2_preds) if args.v2_preds else None,
             config_path=Path(args.config) if args.config else Path("configs/production_ensemble.json"),
             lam=args.lam,
+            v2_twin_ratio=args.v2_twin_ratio,
+            use_claude_gate=args.enable_claude_gate,
+            active_names=args.models,
             auto_prune=args.auto_prune,
             lock_config=args.lock_config,
         )

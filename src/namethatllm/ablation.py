@@ -680,6 +680,7 @@ class UnseenStepwiseAuditor:
                 "svc_4view": "LinearSVC (4-View)",
                 "lexical_5v": "Lexical Comp (5-View)",
                 "qwen3_14b_p2": "Qwen3-14B Part-2",
+                "qwen3_14b_inhouse_v2": "Qwen3-14B-v2",
                 "qwen3_14b_p1": "Qwen3-14B Part-1",
                 "qwen25_14b_p2": "Qwen2.5-14B Part-2",
                 "deberta_p2": "DeBERTa-v3-Large",

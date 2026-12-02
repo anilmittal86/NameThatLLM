@@ -168,11 +168,13 @@ def train_prompt_group_step(
             )
             scaled_loss = loss_p / float(max(accum_steps, 1))
             loss_to_bw = manual_scaler.scale_loss(scaled_loss) if use_manual else scaled_loss
+        loss_p_val = float(loss_p.item())
+        if not loss_p.requires_grad:
+            return loss_p_val, loss_p_val, 0.0
         if use_grad_scaler:
             scaler.scale(loss_to_bw).backward()
         else:
             loss_to_bw.backward()
-        loss_p_val = float(loss_p.item())
         return loss_p_val, loss_p_val, 0.0
 
     was_training = model.training
@@ -382,6 +384,7 @@ def _resume_checkpoint(
     resume_ckpt: str | Path,
     target_family: str | None,
     is_specialist: bool,
+    expected_max_len: int | None = None,
 ) -> None:
     """Restores adapter weights and verified head tensors from a compatible checkpoint directory."""
     resume_dir = Path(str(resume_ckpt))
@@ -401,6 +404,18 @@ def _resume_checkpoint(
         raise FileNotFoundError(
             f"resume_from_checkpoint={resume_ckpt!r} must contain adapter/ (or adapter_model.safetensors) and heads.safetensors"
         )
+    meta_p = resume_dir / "meta.json"
+    if meta_p.exists():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            ckpt_max_len = (meta.get("cfg") or {}).get("max_len")
+            if expected_max_len is not None and ckpt_max_len is not None and int(ckpt_max_len) != int(expected_max_len):
+                print(
+                    f"[Trainer Warning] max_len mismatch on resume: checkpoint meta.json has max_len={ckpt_max_len}, "
+                    f"while train_cfg specifies max_len={expected_max_len}!"
+                )
+        except Exception as e:
+            print(f"[Trainer Warning] Could not inspect meta.json from {meta_p}: {e}")
     if str(adapter_file).endswith(".safetensors"):
         adapter_sd = load_file(str(adapter_file))
     else:
@@ -983,6 +998,119 @@ def _run_stage1(
         print(f"[Trainer] Warning: could not export Stage 1 intermediate checkpoint: {e}")
 
 
+def _extract_stage2_features(
+    model: MultiLayerLoRAClassifier,
+    ds: Dataset,
+    collate_fn: Any,
+    batch_size: int,
+    device: torch.device,
+    precision: PrecisionSpec,
+    drop_first_token: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts float32 concatenated representations and active token counts once in eval mode."""
+    model.eval()
+    loader_eval = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    z_list: list[np.ndarray] = []
+    tok_len_list: list[np.ndarray] = []
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", enabled=torch.cuda.is_available(), dtype=precision.compute_dtype):
+            for batch in loader_eval:
+                b_ids = batch["input_ids"].to(device)
+                b_mask = batch["attention_mask"].to(device)
+                max_l = max(int(b_mask.sum(dim=1).max().item()), 2)
+                z_b = model.forward_features(b_ids[:, :max_l], b_mask[:, :max_l], drop_first_token=drop_first_token)
+                z_list.append(z_b.float().cpu().numpy())
+                tok_len_list.append(b_mask[:, :max_l].sum(dim=1).cpu().numpy().astype(np.int64))
+    z_arr = np.vstack(z_list) if z_list else np.empty((0, model.total_dim), dtype=np.float32)
+    tok_arr = np.concatenate(tok_len_list) if tok_len_list else np.empty(0, dtype=np.int64)
+    return z_arr, tok_arr
+
+
+def _cached_centered_group_step(
+    model: MultiLayerLoRAClassifier,
+    Z_train_t: torch.Tensor,
+    y_train_t: torch.Tensor,
+    idxs: list[int],
+    *,
+    family_margin: float,
+    label_smoothing: float,
+    weight: torch.Tensor | None,
+    boost_hard_sisters: bool,
+    accum_steps: int,
+    compute_dtype: torch.dtype,
+    scaler: Any | None = None,
+    manual_scaler: Any | None = None,
+) -> tuple[float, float, float]:
+    """Runs one prompt-centered Stage-2 step over cached representations for centered_head only."""
+    N_grp = len(idxs)
+    if N_grp < 2:
+        return 0.0, 0.0, 0.0
+    head_dev = model.centered_head.weight.device
+    idx_t = torch.tensor(idxs, device=head_dev, dtype=torch.long)
+    Z_grp = Z_train_t.index_select(0, idx_t)
+    y_grp = y_train_t.index_select(0, idx_t)
+    if N_grp >= 8 and torch.rand(1).item() < 0.25:
+        min_k = min(N_grp, max(8, N_grp // 2))
+        k = int(torch.randint(min_k, N_grp + 1, (1,)).item())
+        sub_indices = torch.randperm(N_grp, device=head_dev)[:k]
+        mu_prompt = Z_grp[sub_indices].mean(dim=0, keepdim=True)
+    else:
+        mu_prompt = Z_grp.mean(dim=0, keepdim=True)
+    Z_c = (Z_grp - mu_prompt).detach()
+
+    with torch.no_grad():
+        plain_dev = model.plain_head.weight.device
+        logits_p = model.plain_head(Z_grp.to(device=plain_dev, dtype=model.plain_head.weight.dtype))
+        loss_p_t = family_margin_cross_entropy(
+            logits_p,
+            y_grp.to(plain_dev),
+            family_margin=family_margin,
+            label_smoothing=label_smoothing,
+            weight=weight.to(plain_dev) if weight is not None else None,
+            boost_hard_sisters=boost_hard_sisters,
+        )
+        loss_p_val = float(loss_p_t.item())
+
+    use_manual = manual_scaler is not None and getattr(manual_scaler, "is_enabled", lambda: False)()
+    use_grad_scaler = (not use_manual) and scaler is not None and getattr(scaler, "is_enabled", lambda: False)()
+    with torch.amp.autocast("cuda", enabled=torch.cuda.is_available(), dtype=compute_dtype):
+        logits_c = model.predict_centered(Z_c)
+        loss_c = family_margin_cross_entropy(
+            logits_c,
+            y_grp,
+            family_margin=family_margin,
+            label_smoothing=label_smoothing,
+            weight=weight.to(head_dev) if weight is not None else None,
+            boost_hard_sisters=boost_hard_sisters,
+        )
+        scaled_loss = loss_c / float(max(accum_steps, 1))
+        loss_to_bw = manual_scaler.scale_loss(scaled_loss) if use_manual else scaled_loss
+    if use_grad_scaler:
+        scaler.scale(loss_to_bw).backward()
+    else:
+        loss_to_bw.backward()
+    loss_c_val = float(loss_c.item())
+    return loss_c_val, loss_p_val, loss_c_val
+
+
+def _assert_frozen_plain_and_norms_unchanged(
+    model: MultiLayerLoRAClassifier,
+    plain_w_ref: torch.Tensor | None,
+    plain_b_ref: torch.Tensor | None,
+    norms_ref: list[tuple[torch.Tensor, torch.Tensor | None]] | None,
+) -> None:
+    """Asserts plain_head and per-layer LayerNorms remained bit-exact under stage2.freeze_plain_head."""
+    assert plain_w_ref is not None and plain_b_ref is not None and norms_ref is not None
+    assert torch.equal(model.plain_head.weight.detach().cpu(), plain_w_ref), "plain_head.weight changed despite freeze_plain_head=True"
+    assert torch.equal(model.plain_head.bias.detach().cpu(), plain_b_ref), "plain_head.bias changed despite freeze_plain_head=True"
+    for n_idx, (n_mod, (w_ref, b_ref)) in enumerate(zip(model.norms, norms_ref)):
+        assert torch.equal(n_mod.weight.detach().cpu(), w_ref), f"norms[{n_idx}].weight changed despite freeze_plain_head=True"
+        if b_ref is not None:
+            assert n_mod.bias is not None and torch.equal(n_mod.bias.detach().cpu(), b_ref), (
+                f"norms[{n_idx}].bias changed despite freeze_plain_head=True"
+            )
+
+
 def _run_stage2(
     model: MultiLayerLoRAClassifier,
     tok: Any,
@@ -1008,11 +1136,41 @@ def _run_stage2(
     run_context: dict[str, Any] | None = None,
     bench_eval_bs: int = 8,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Executes Stage 2 prompt-grouped contrastive fine-tuning, SWA averaging, and OOF/Ridge calibration."""
-    if bool(stage2_cfg.get("freeze_backbone", False)):
-        print("[Trainer] Freezing backbone parameters for Stage 2 (exclusively training norms, plain_head, and centered_head)...")
+    """Executes Stage 2 prompt-grouped fine-tuning (or cached centered-head fast path), SWA averaging, and OOF/Ridge calibration."""
+    freeze_backbone = bool(stage2_cfg.get("freeze_backbone", False))
+    freeze_plain_head = bool(stage2_cfg.get("freeze_plain_head", False))
+    if freeze_backbone:
+        msg = (
+            "[Trainer] Freezing backbone parameters for Stage 2 "
+            + (
+                "(and freezing norms + plain_head bit-for-bit; training centered_head only)..."
+                if freeze_plain_head
+                else "(exclusively training norms, plain_head, and centered_head)..."
+            )
+        )
+        print(msg)
         for p in model.backbone.parameters():
             p.requires_grad = False
+
+    plain_w_ref: torch.Tensor | None = None
+    plain_b_ref: torch.Tensor | None = None
+    norms_ref: list[tuple[torch.Tensor, torch.Tensor | None]] | None = None
+    if freeze_plain_head:
+        if not freeze_backbone:
+            print("[Trainer] Freezing Stage 2 norms and plain_head bit-for-bit...")
+        for p in model.plain_head.parameters():
+            p.requires_grad = False
+        for p in model.norms.parameters():
+            p.requires_grad = False
+        plain_w_ref = model.plain_head.weight.detach().cpu().clone()
+        plain_b_ref = model.plain_head.bias.detach().cpu().clone()
+        norms_ref = [
+            (
+                n.weight.detach().cpu().clone(),
+                n.bias.detach().cpu().clone() if n.bias is not None else None,
+            )
+            for n in model.norms
+        ]
 
     df_tr = pd.read_csv(train_path)
     if bench_bundle is not None:
@@ -1038,13 +1196,19 @@ def _run_stage2(
         run_context["s2_micro_batch"] = int(bs2)
         run_context["s2_accum_steps"] = int(accum2)
     collate_fn = functools.partial(collate_text_batch, pad_token_id=tok_spec.pad_id)
+    y_train = np.array([sub_lab2i[m] for m in df_tr["model"]], dtype=np.int64)
+    prompts_train = df_tr["prompt_id"].to_numpy()
     ds2 = TextSequenceDataset(
         df_tr["text"].tolist(),
-        [sub_lab2i[m] for m in df_tr["model"]],
+        y_train.tolist(),
         df_tr["prompt_id"].tolist(),
         tok,
         tok_spec=tok_spec,
     )
+
+    s2_eval_bs = int(stage2_cfg.get("eval_batch_size", max(adapter.stage2_eval_batch_size(), bench_eval_bs)))
+    Z_train: np.ndarray | None = None
+    cached_fast_path = freeze_backbone and freeze_plain_head and bool(stage2_cfg.get("enabled", True))
 
     if bool(stage2_cfg.get("enabled", True)):
         if bool(stage2_cfg.get("warmstart_centered_from_plain", bool(train_cfg.get("fresh_init", True)))):
@@ -1057,10 +1221,6 @@ def _run_stage2(
                 model.centered_head.bias.zero_()
             print(f"[Trainer Stage 2] Warm-started centered_head from unit-normalized plain_head directions (row_norm={target_norm:.2f}).")
 
-        sampler2 = PromptGroupBatchSampler(df_tr["prompt_id"].tolist(), batch_size=bs2, shuffle=True)
-        loader2 = DataLoader(ds2, batch_sampler=sampler2, collate_fn=collate_fn)
-        n_batches2 = len(loader2)
-
         lora_ratio2 = float(stage2_cfg.get("lora_plus_ratio", 2.5))
         param_groups2 = _get_loraplus_param_groups(
             model,
@@ -1068,8 +1228,31 @@ def _run_stage2(
             lr_head=float(stage2_cfg.get("lr_head", 2e-4)),
             lora_plus_ratio=lora_ratio2,
             include_centered_head=True,
+            include_plain_head=not freeze_plain_head,
+            include_norms=not freeze_plain_head,
         )
-        opt2 = torch.optim.AdamW(param_groups2, weight_decay=float(train_cfg.get("weight_decay", 0.01)))
+        s2_wd = float(stage2_cfg.get("weight_decay", train_cfg.get("weight_decay", 0.01)))
+        opt2 = torch.optim.AdamW(param_groups2, weight_decay=s2_wd)
+
+        Z_train_t: torch.Tensor | None = None
+        y_train_t: torch.Tensor | None = None
+        loader2: DataLoader | None = None
+        sample_tok_lens: np.ndarray | None = None
+        if cached_fast_path:
+            print(f"[Trainer Stage 2] Extracting cached embeddings Z_train once upfront (bs={s2_eval_bs}) for frozen-backbone centered_head training...")
+            Z_train, sample_tok_lens = _extract_stage2_features(
+                model, ds2, collate_fn, s2_eval_bs, device, precision, tok_spec.drop_first_token
+            )
+            head_dev = model.centered_head.weight.device
+            Z_train_t = torch.from_numpy(Z_train).to(device=head_dev, dtype=model.centered_head.weight.dtype)
+            y_train_t = torch.from_numpy(y_train).to(device=head_dev, dtype=torch.long)
+            sampler2 = PromptGroupBatchSampler(df_tr["prompt_id"].tolist(), shuffle=True)
+            n_batches2 = sum(1 for idxs in sampler2 if len(idxs) >= 2)
+        else:
+            sampler2 = PromptGroupBatchSampler(df_tr["prompt_id"].tolist(), batch_size=bs2, shuffle=True)
+            loader2 = DataLoader(ds2, batch_sampler=sampler2, collate_fn=collate_fn)
+            n_batches2 = len(loader2)
+
         epochs2 = int(stage2_cfg.get("epochs", 2))
         total_steps2 = max(1, n_batches2 * epochs2)
         total_opt_steps2 = max(1, epochs2 * max(1, math.ceil(n_batches2 / max(accum2, 1))))
@@ -1100,7 +1283,17 @@ def _run_stage2(
             print(f"[Trainer Stage 2] Enabled _ManualFP16LossScaler (initial scale={manual_scaler2.scale:.1f})")
         step_telemetry2: list[dict[str, Any]] = run_context.setdefault("step_telemetry", []) if run_context is not None else []
         s2_boost_hard = bool(train_cfg.get("boost_hard_sisters", True))
-        model.train()
+
+        if cached_fast_path:
+            model.train()
+            model.backbone.eval()
+            model.norms.eval()
+            model.plain_head.eval()
+            model.centered_head.train()
+            model.dropouts.train()
+        else:
+            model.train()
+
         global_step2 = 0
         opt_step2 = 0
         skipped_steps2 = 0
@@ -1117,37 +1310,68 @@ def _run_stage2(
             win_plain_sum2 = 0.0
             win_cent_sum2 = 0.0
             win_groups2 = 0
-            for step_idx, batch in enumerate(loader2):
+
+            if cached_fast_path:
+                epoch_iter: Any = [idxs for idxs in sampler2 if len(idxs) >= 2]
+                n_ep_steps = len(epoch_iter)
+            else:
+                assert loader2 is not None
+                epoch_iter = loader2
+                n_ep_steps = n_batches2
+
+            for step_idx, item in enumerate(epoch_iter):
                 global_step2 += 1
                 win_start = step_idx - (step_idx % max(accum2, 1))
-                eff_accum2 = min(accum2, n_batches2 - win_start) if (accum2 > 1 and win_start + accum2 > n_batches2) else max(accum2, 1)
-                sup_ramp = min(1.0, float(global_step2) / float(supcon_warmup_batches))
-                loss2_tot, loss2_p, loss2_c = train_prompt_group_step(
-                    model=model,
-                    opt=opt2,
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    labels=batch["labels"].to(device),
-                    micro_batch_size=bs2,
-                    centered_weight=s2_centered_w,
-                    family_margin=family_margin,
-                    supcon_weight=supcon_s2_target * sup_ramp,
-                    label_smoothing=s2_label_smooth,
-                    accum_steps=eff_accum2,
-                    compute_dtype=precision.compute_dtype,
-                    weight=stage2_class_weights,
-                    drop_first_token=tok_spec.drop_first_token,
-                    scaler=scaler2,
-                    boost_hard_sisters=s2_boost_hard,
-                    manual_scaler=manual_scaler2,
-                )
-                win_samples2 += int(batch["input_ids"].shape[0])
-                win_tokens2 += int(batch["attention_mask"].sum().item())
+                eff_accum2 = min(accum2, n_ep_steps - win_start) if (accum2 > 1 and win_start + accum2 > n_ep_steps) else max(accum2, 1)
+                if cached_fast_path:
+                    assert Z_train_t is not None and y_train_t is not None and sample_tok_lens is not None
+                    loss2_tot, loss2_p, loss2_c = _cached_centered_group_step(
+                        model=model,
+                        Z_train_t=Z_train_t,
+                        y_train_t=y_train_t,
+                        idxs=item,
+                        family_margin=family_margin,
+                        label_smoothing=s2_label_smooth,
+                        weight=stage2_class_weights,
+                        boost_hard_sisters=s2_boost_hard,
+                        accum_steps=eff_accum2,
+                        compute_dtype=precision.compute_dtype,
+                        scaler=scaler2,
+                        manual_scaler=manual_scaler2,
+                    )
+                    item_samples = len(item)
+                    item_tokens = int(sample_tok_lens[item].sum())
+                else:
+                    sup_ramp = min(1.0, float(global_step2) / float(supcon_warmup_batches))
+                    loss2_tot, loss2_p, loss2_c = train_prompt_group_step(
+                        model=model,
+                        opt=opt2,
+                        input_ids=item["input_ids"].to(device),
+                        attention_mask=item["attention_mask"].to(device),
+                        labels=item["labels"].to(device),
+                        micro_batch_size=bs2,
+                        centered_weight=s2_centered_w,
+                        family_margin=family_margin,
+                        supcon_weight=supcon_s2_target * sup_ramp,
+                        label_smoothing=s2_label_smooth,
+                        accum_steps=eff_accum2,
+                        compute_dtype=precision.compute_dtype,
+                        weight=stage2_class_weights,
+                        drop_first_token=tok_spec.drop_first_token,
+                        scaler=scaler2,
+                        boost_hard_sisters=s2_boost_hard,
+                        manual_scaler=manual_scaler2,
+                    )
+                    item_samples = int(item["input_ids"].shape[0])
+                    item_tokens = int(item["attention_mask"].sum().item())
+
+                win_samples2 += item_samples
+                win_tokens2 += item_tokens
                 win_loss_sum2 += float(loss2_tot)
                 win_plain_sum2 += float(loss2_p)
                 win_cent_sum2 += float(loss2_c)
                 win_groups2 += 1
-                if (step_idx + 1) % max(accum2, 1) == 0 or (step_idx + 1) == n_batches2:
+                if (step_idx + 1) % max(accum2, 1) == 0 or (step_idx + 1) == n_ep_steps:
                     grad_metrics2: dict[str, float] = {}
                     did_step = _step_with_grad_guard(
                         model, opt2, sched2, scaler=scaler2, manual_scaler=manual_scaler2, max_grad_norm=1.0, metrics_out=grad_metrics2
@@ -1197,7 +1421,7 @@ def _run_stage2(
                     lr2_now = sched2.get_last_lr()[0] if hasattr(sched2, "get_last_lr") else 0.0
                     scale2_str = f" | Scale: {manual_scaler2.scale:.0f}" if (manual_scaler2 is not None and manual_scaler2.is_enabled()) else ""
                     print(
-                        f"[Trainer Stage 2] Epoch {ep + 1}/{epochs2} Group {step_idx + 1}/{n_batches2} (Global {global_step2}/{total_steps2}) "
+                        f"[Trainer Stage 2] Epoch {ep + 1}/{epochs2} Group {step_idx + 1}/{n_ep_steps} (Global {global_step2}/{total_steps2}) "
                         f"| Plain: {loss2_p:.4f} | Centered: {loss2_c:.4f} | LR: {lr2_now:.2e}{scale2_str} "
                         f"| Skipped: {skipped_steps2} | Elapsed: {elapsed_s2_m:.1f}m"
                     )
@@ -1213,10 +1437,13 @@ def _run_stage2(
                 p.data.copy_((swa_shadow[p] / float(swa_steps)).to(p.device, p.dtype))
             del swa_shadow
 
-        del loader2, opt2, sched2, sampler2
+        del opt2, sched2, sampler2, loader2, Z_train_t, y_train_t
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+        if freeze_plain_head:
+            _assert_frozen_plain_and_norms_unchanged(model, plain_w_ref, plain_b_ref, norms_ref)
 
         try:
             with adapter.export_context(model.backbone):
@@ -1237,24 +1464,15 @@ def _run_stage2(
         except Exception as e:
             print(f"[Trainer] Warning saving Stage 2 intermediate checkpoint: {e}")
 
-    print("[Trainer] Extracting Stage 2 embeddings for calibration & 5-Stage OOF Cross-Validation...")
-    model.eval()
-    s2_eval_bs = int(stage2_cfg.get("eval_batch_size", max(adapter.stage2_eval_batch_size(), bench_eval_bs)))
-    loader_eval = DataLoader(ds2, batch_size=s2_eval_bs, shuffle=False, collate_fn=collate_fn)
-    Z_list = []
-    with torch.no_grad():
-        with torch.amp.autocast("cuda", enabled=torch.cuda.is_available(), dtype=precision.compute_dtype):
-            for batch in loader_eval:
-                b_ids = batch["input_ids"].to(device)
-                b_mask = batch["attention_mask"].to(device)
-                max_l = max(int(b_mask.sum(dim=1).max().item()), 2)
-                z_b = model.forward_features(b_ids[:, :max_l], b_mask[:, :max_l], drop_first_token=tok_spec.drop_first_token)
-                Z_list.append(z_b.float().cpu().numpy())
-    Z_train = np.vstack(Z_list)
-    y_train = np.array([sub_lab2i[m] for m in df_tr["model"]], dtype=np.int64)
-    prompts_train = df_tr["prompt_id"].to_numpy()
+    if Z_train is None:
+        print(f"[Trainer] Extracting Stage 2 embeddings (bs={s2_eval_bs}) for calibration & 5-Stage OOF Cross-Validation...")
+        Z_train, _ = _extract_stage2_features(
+            model, ds2, collate_fn, s2_eval_bs, device, precision, tok_spec.drop_first_token
+        )
+    else:
+        print("[Trainer] Reusing cached Stage 2 embeddings for wPCA & 5-Fold OOF Cross-Validation...")
 
-    del loader_eval, ds2
+    del ds2
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -1269,7 +1487,7 @@ def _run_stage2(
         ridge_alpha = float(stage2_cfg.get("ridge_alpha", default_alpha))
         ridge_ls = float(stage2_cfg.get("ridge_label_smoothing", stage2_cfg.get("label_smoothing", default_ls)))
         W_p, b_p, W_c, b_c = fit_ridge_heads(Z_train, y_train, prompts_train, alpha=ridge_alpha, label_smoothing=ridge_ls, num_classes=num_classes)
-        if w_ridge_p > 0.0:
+        if w_ridge_p > 0.0 and not freeze_plain_head:
             _blend_head(model.plain_head, W_p, b_p, w_neural=1.0 - w_ridge_p, w_ridge=w_ridge_p)
         if w_ridge_c > 0.0:
             _blend_head(model.centered_head, W_c, b_c, w_neural=1.0 - w_ridge_c, w_ridge=w_ridge_c)
@@ -1290,6 +1508,9 @@ def _run_stage2(
             )
         except Exception as e:
             print(f"[Stage 2 CV Warning] OOF cross-validation failed ({e}); continuing to checkpoint export.")
+
+    if freeze_plain_head:
+        _assert_frozen_plain_and_norms_unchanged(model, plain_w_ref, plain_b_ref, norms_ref)
 
     with adapter.export_context(model.backbone):
         export_compatible_checkpoint(
@@ -1555,7 +1776,14 @@ def run_training_pipeline(
 
     resume_ckpt = train_cfg.get("resume_from_checkpoint")
     if resume_ckpt:
-        _resume_checkpoint(model, resume_ckpt, target_family, is_specialist)
+        expected_ml = train_cfg.get("max_len")
+        _resume_checkpoint(
+            model,
+            resume_ckpt,
+            target_family,
+            is_specialist,
+            expected_max_len=int(expected_ml) if expected_ml is not None else int(tok_spec.max_len),
+        )
     else:
         print(f"[Trainer] Starting fresh training initialization (fresh_init={bool(train_cfg.get('fresh_init', True))}).")
 

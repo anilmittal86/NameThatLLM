@@ -241,6 +241,52 @@
         "epochs": 2,
         "warmup_steps": 15
       }
+    },
+    "modal_stage2_frozen": {
+      "version": "3.4.0",
+      "name": "qwen3_14b_inhouse_v2_160k_s1best_s2frozen",
+      "description": "Frozen-backbone Stage 2 on stage1_best (Opt 4000, max_len=512): preserves plain_head bit-for-bit, trains regularized centered_head + wPCA_bank.npz + leak-free 5-fold OOF CV + Bench-1800 Sinkhorn/Blend reports.",
+      "hardware": {
+        "gpu": "A100-80GB",
+        "cpu": 4,
+        "memory_mb": 32768,
+        "timeout_sec": 3600,
+        "gradient_checkpointing": false,
+        "bf16": "auto",
+        "num_workers": 2
+      },
+      "max_len": 512,
+      "fresh_init": false,
+      "resume_from_checkpoint": "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+      "family_margin": 0.40,
+      "supcon_weight": 0.0,
+      "output_dir": "export_inhouse_qwen3_14b_v2_160k_s1best_s2frozen",
+      "stage1": {
+        "enabled": false,
+        "eval_batch_size": 32
+      },
+      "stage2": {
+        "enabled": true,
+        "freeze_backbone": true,
+        "freeze_plain_head": true,
+        "lr_lora": 0.0,
+        "lr_head": 1.0e-4,
+        "weight_decay": 0.05,
+        "batch_size": 9,
+        "gradient_accumulation_steps": 2,
+        "epochs": 2,
+        "warmup_steps": 15,
+        "warmstart_centered_from_plain": true,
+        "centered_init_norm": 0.65,
+        "supcon_weight": 0.0,
+        "label_smoothing": 0.05,
+        "swa": true,
+        "swa_start_frac": 0.5,
+        "plain_ridge_weight": 0.0,
+        "centered_ridge_weight": 0.0,
+        "check_overfitting": true,
+        "n_splits": 5
+      }
     }
   }
 }

@@ -801,8 +801,8 @@ def test_modal_full_144k_v2_config_contract() -> None:
         assert cfg["backbone_family"] == "qwen"
 
 
-def test_modal_workers_fail_fast_on_missing_config_and_no_hardcoded_secrets(monkeypatch) -> None:
-    """Unified train_cloud_worker raises FileNotFoundError on missing config and has zero hardcoded tokens."""
+def test_modal_workers_fail_fast_on_missing_config_and_no_hardcoded_secrets(tmp_path: Path, monkeypatch) -> None:
+    """Unified train_cloud_worker raises FileNotFoundError on missing config and supports lowercase/uppercase Kaggle keys."""
     import modal_trainer
 
     src_text = (WORKSPACE_DIR / "scripts" / "modal_trainer.py").read_text(encoding="utf-8")
@@ -820,11 +820,23 @@ def test_modal_workers_fail_fast_on_missing_config_and_no_hardcoded_secrets(monk
 
     monkeypatch.delenv("KAGGLE_KEY", raising=False)
     monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.delenv("KAGGLE_USERNAME", raising=False)
+    monkeypatch.delenv("key", raising=False)
+    monkeypatch.delenv("username", raising=False)
     try:
         modal_trainer._configure_kaggle_auth()
         raise AssertionError("Expected RuntimeError when KAGGLE_KEY is unset")
     except RuntimeError as exc:
         assert "KAGGLE_KEY" in str(exc)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("key", "tok_dummy_123")
+    monkeypatch.setenv("username", "custom_user")
+    modal_trainer._configure_kaggle_auth()
+    assert json.loads((tmp_path / ".kaggle" / "kaggle.json").read_text(encoding="utf-8")) == {
+        "username": "custom_user",
+        "key": "tok_dummy_123",
+    }
 
 
 def test_apply_lora_respects_gradient_checkpointing_flag() -> None:
@@ -1167,6 +1179,255 @@ def test_stage1_only_skips_stage2_reuses_s1_end_full_and_disables_persistent_wor
     ):
         assert (rep_dir / fname).is_file()
     assert len(list((rep_dir / "charts").glob("*.png"))) >= 10
+
+
+def test_oof_d_prime_high_dim_noise_near_zero() -> None:
+    """5-fold OOF signed d' stays near zero on isotropic high-dimensional noise."""
+    from namethatllm.training.reporting import _compute_feature_geometry
+
+    rng = np.random.RandomState(42)
+    Z = rng.randn(200, 4096)
+    y = np.repeat(np.arange(4, dtype=np.int64), 50)
+    geo = _compute_feature_geometry(Z, y, layers=[1, 2], class_labels=["c0", "c1", "c2", "c3"])
+
+    assert geo["separation_method"] == "oof_stratified_kfold"
+    assert geo["separation_n_splits"] == 5
+    for row in geo["separation_rows"]:
+        assert -0.45 < row["d_prime"] < 0.45
+
+
+def test_oof_d_prime_high_cosine_signal_preserved() -> None:
+    """High family centroid cosine (>0.90) and genuine orthogonal signal (true d'=2.0) coexist cleanly."""
+    from namethatllm.training.reporting import _compute_feature_geometry
+
+    rng = np.random.RandomState(42)
+    n_per_cls = 100
+    d_total = 2048
+    v_fam = np.zeros(d_total, dtype=np.float64)
+    v_fam[0] = 20.0
+    u_sig = np.zeros(d_total, dtype=np.float64)
+    u_sig[1] = 1.0
+    u_out = np.zeros(d_total, dtype=np.float64)
+    u_out[2] = 10.0
+
+    # Include outgroup classes so global-mean subtraction preserves +v_fam on the family pair,
+    # and keep std=1.0 on the signal axis while avoiding D/n isotropic drowning across 2047 idle dims.
+    Z = rng.randn(4 * n_per_cls, d_total) * 0.1
+    Z[:, 1] = rng.randn(4 * n_per_cls) * 1.0
+    Z[0:n_per_cls] += v_fam + u_sig
+    Z[n_per_cls : 2 * n_per_cls] += v_fam - u_sig
+    Z[2 * n_per_cls : 3 * n_per_cls] += -v_fam + u_out
+    Z[3 * n_per_cls : 4 * n_per_cls] += -v_fam - u_out
+    y = np.repeat(np.arange(4, dtype=np.int64), n_per_cls)
+
+    geo = _compute_feature_geometry(Z, y, layers=[1, 2], class_labels=["fam_a", "fam_b", "out_0", "out_1"])
+    assert geo["centroid_sim_matrix"][0, 1] > 0.90
+    row_a, row_b = geo["separation_rows"][0], geo["separation_rows"][1]
+    assert row_a["nearest_confuser"] == "fam_b"
+    assert row_b["nearest_confuser"] == "fam_a"
+    assert 1.4 < row_a["d_prime"] < 2.6
+    assert 1.4 < row_b["d_prime"] < 2.6
+
+
+def test_plot_feature_separation_handles_negative_oof_d_prime(tmp_path: Path) -> None:
+    """Chart plotter handles negative/near-zero OOF d' values without matplotlib errors."""
+    from namethatllm.training.reporting import _plot_feature_separation
+
+    out_png = tmp_path / "04_feature_separation.png"
+    sep_rows = [
+        {"idx": 0, "model": "cls_a", "d_prime": -0.12, "nearest_confuser": "cls_b"},
+        {"idx": 1, "model": "cls_b", "d_prime": 0.45, "nearest_confuser": "cls_a"},
+        {"idx": 2, "model": "cls_c", "d_prime": 1.85, "nearest_confuser": "cls_b"},
+    ]
+    _plot_feature_separation(out_png, sep_rows)
+    assert out_png.is_file() and out_png.stat().st_size > 1000
+
+
+def _make_mock_qwen_env(tmp_path: Path, n_prompts: int = 5, include_singleton: bool = False):
+    """Creates tiny deterministic train.csv, v2 pool, bench parquet, and mock backbone/tokenizer."""
+    from transformers import PretrainedConfig
+
+    inp = tmp_path / "inp"
+    inp.mkdir(parents=True, exist_ok=True)
+    train_rows = [
+        {"prompt_id": f"p{r}", "model": m, "text": f"Gold {r} sample by {m} text payload."}
+        for r in range(n_prompts)
+        for m in LABELS
+    ]
+    if include_singleton:
+        train_rows.append({"prompt_id": "p_singleton", "model": LABELS[0], "text": "Lonely singleton prompt text sample."})
+    pd.DataFrame(train_rows).to_csv(inp / "train.csv", index=False)
+    pd.DataFrame(
+        [{"text": f"Pool row {r} by {m} valid sequence payload.", "model": m, "match_weight": 1.0, "priority": 1} for r in range(3) for m in LABELS]
+    ).to_parquet(inp / "clean_master_pool_v2.parquet", index=False)
+    pd.DataFrame(
+        [{"model": m, "text": f"Bench clean sample {r} by {m} payload."} for r in range(2) for m in LABELS]
+    ).to_parquet(inp / "clean_benchmark_1800_rows.parquet", index=False)
+
+    class _MinLayer(nn.Module):
+        def __init__(self, h: int = 16) -> None:
+            super().__init__()
+            self.lin = nn.Linear(h, h)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.1 * self.lin(x)
+
+    class _MinBB(nn.Module):
+        def __init__(self, h: int = 16, n_l: int = 2) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(128, h)
+            self.layers = nn.ModuleList([_MinLayer(h) for _ in range(n_l)])
+            self.config = PretrainedConfig(hidden_size=h, num_hidden_layers=n_l, vocab_size=128)
+
+        def forward(self, input_ids, **kwargs):
+            h = self.embed(input_ids.clamp(0, 127))
+            hs = [h]
+            for l in self.layers:
+                h = l(h)
+                hs.append(h)
+            return SimpleNamespace(last_hidden_state=h, hidden_states=tuple(hs))
+
+    class _MinTok:
+        pad_token_id, eos_token_id = 0, 2
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [ord(c) % 60 + 5 for c in str(text)[:16]]}
+
+        def __len__(self) -> int:
+            return 128
+
+    base_cfg = {
+        "backbone_family": "qwen",
+        "backbone": "mock-qwen",
+        "fresh_init": True,
+        "eval_benchmark": True,
+        "input_dir": str(inp),
+        "layers": [1, 2],
+        "keep_layers": 2,
+        "max_len": 20,
+        "lora_r": 4,
+        "lora_alpha": 8,
+        "lora_target_modules": ["lin"],
+        "gradient_checkpointing": False,
+        "smoke": True,
+        "mock_tokenizer": _MinTok(),
+        "mock_backbone": _MinBB(),
+    }
+    return inp, _MinBB, _MinTok, base_cfg
+
+
+def test_frozen_stage2_preserves_plain_head_and_norms_bit_exact(tmp_path: Path) -> None:
+    """Resuming into frozen Stage 2 preserves plain_head + norms bit-for-bit, trains centered_head, and writes all artifacts."""
+    from safetensors.torch import load_file
+
+    _, _MinBB, _MinTok, base_cfg = _make_mock_qwen_env(tmp_path, n_prompts=5, include_singleton=False)
+    ckpt_init = tmp_path / "stage1_ckpt"
+    s1_cfg = dict(base_cfg)
+    s1_cfg.update({
+        "name": "s1_seed",
+        "output_dir": str(ckpt_init),
+        "eval_benchmark": False,
+        "stage1": {"enabled": True, "epochs": 1, "batch_size": 9, "gradient_accumulation_steps": 1, "save_steps": 0, "eval_steps": 0, "class_quotas": {m: 2 for m in LABELS}},
+        "stage2": {"enabled": False, "check_overfitting": False},
+    })
+    run_training_pipeline(s1_cfg)
+    before_heads = load_file(str(ckpt_init / "heads.safetensors"))
+
+    out_s2 = tmp_path / "s2_frozen_out"
+    s2_cfg = dict(base_cfg)
+    s2_cfg.update({
+        "name": "s2_frozen",
+        "fresh_init": False,
+        "resume_from_checkpoint": str(ckpt_init),
+        "output_dir": str(out_s2),
+        "mock_tokenizer": _MinTok(),
+        "mock_backbone": _MinBB(),
+        "stage1": {"enabled": False, "eval_batch_size": 9},
+        "stage2": {
+            "enabled": True,
+            "freeze_backbone": True,
+            "freeze_plain_head": True,
+            "lr_lora": 0.0,
+            "lr_head": 5e-3,
+            "weight_decay": 0.05,
+            "epochs": 2,
+            "batch_size": 9,
+            "gradient_accumulation_steps": 2,
+            "swa": True,
+            "plain_ridge_weight": 0.35,
+            "centered_ridge_weight": 0.0,
+            "check_overfitting": True,
+            "n_splits": 5,
+        },
+    })
+    run_training_pipeline(s2_cfg)
+    after_heads = load_file(str(out_s2 / "heads.safetensors"))
+
+    for key in before_heads:
+        if key == "plain.weight" or key == "plain.bias" or key.startswith("norms."):
+            assert torch.equal(after_heads[key], before_heads[key]), f"{key} mutated despite stage2.freeze_plain_head=True"
+
+    assert torch.isfinite(after_heads["centered.weight"]).all()
+    assert torch.isfinite(after_heads["centered.bias"]).all()
+    assert not torch.equal(after_heads["centered.weight"], before_heads["centered.weight"])
+    assert not torch.equal(after_heads["centered.bias"], before_heads["centered.bias"])
+
+    assert (out_s2 / "wPCA_bank.npz").is_file()
+    assert (out_s2 / "stage2_cv_report.json").is_file()
+    rep_dir = out_s2 / "reports"
+    for fname in ("01_data_audit_report.md", "02_model_report.md", "03_evaluations_report.md", "report_summary.json"):
+        assert (rep_dir / fname).is_file()
+    assert len(list((rep_dir / "charts").glob("*.png"))) == 11
+
+
+def test_frozen_stage2_handles_singleton_prompt_groups(tmp_path: Path) -> None:
+    """Frozen Stage 2 and train_prompt_group_step singleton guard handle N=1 prompt groups with zero crashes."""
+    from namethatllm.training.engine import train_prompt_group_step
+    from namethatllm.training.modeling import MultiLayerLoRAClassifier
+
+    _, _MinBB, _MinTok, base_cfg = _make_mock_qwen_env(tmp_path, n_prompts=3, include_singleton=True)
+    out_dir = tmp_path / "s2_singleton_out"
+    cfg = dict(base_cfg)
+    cfg.update({
+        "name": "s2_singleton_test",
+        "eval_benchmark": False,
+        "output_dir": str(out_dir),
+        "stage1": {"enabled": False},
+        "stage2": {
+            "enabled": True,
+            "freeze_backbone": True,
+            "freeze_plain_head": True,
+            "lr_head": 1e-3,
+            "epochs": 1,
+            "batch_size": 9,
+            "gradient_accumulation_steps": 1,
+            "swa": False,
+            "check_overfitting": False,
+        },
+    })
+    run_training_pipeline(cfg)
+    assert (out_dir / "heads.safetensors").is_file()
+
+    # Also test train_prompt_group_step directly on N=1 when backbone + plain_head are frozen
+    bb = _MinBB()
+    for p in bb.parameters():
+        p.requires_grad = False
+    model = MultiLayerLoRAClassifier(bb, hidden_size=16, layers=[1, 2], num_classes=len(LABELS))
+    for p in model.plain_head.parameters():
+        p.requires_grad = False
+    for p in model.norms.parameters():
+        p.requires_grad = False
+    opt = torch.optim.AdamW(model.centered_head.parameters(), lr=1e-3)
+    loss_tot, loss_p, loss_c = train_prompt_group_step(
+        model=model,
+        opt=opt,
+        input_ids=torch.randint(1, 50, (1, 8)),
+        attention_mask=torch.ones((1, 8), dtype=torch.long),
+        labels=torch.tensor([0], dtype=torch.long),
+    )
+    assert math.isfinite(loss_tot) and math.isfinite(loss_p) and loss_c == 0.0
+
+
 
 
 

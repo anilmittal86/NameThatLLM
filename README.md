@@ -1,19 +1,19 @@
 # Name That LLM: High-Precision Authorship Attribution for 18 Frontier Language Models
 
-[![Kaggle Public Score](https://img.shields.io/badge/Kaggle%20Public%20Score-0.622%20(SOTA)-brightgreen)](https://www.kaggle.com/competitions/name-that-llm)
+[![Kaggle Public Score](https://img.shields.io/badge/Kaggle%20Public%20Score-0.643%20(v92%20%C2%B7%205%20Models)-brightgreen)](https://www.kaggle.com/competitions/name-that-llm)
 [![Codebase Architecture](https://img.shields.io/badge/Architecture-Modular%20PyPA%20Package-blue)](#)
-[![Models](https://img.shields.io/badge/Backbones-Qwen3--14B%20%7C%20Qwen2.5--14B%20%7C%20Qwen3--8B%20%7C%20DeBERTa-orange)](#)
-[![In-House Checkpoint](https://img.shields.io/badge/In--House%20LoRA24-78.61%25%20Holdout%20BAcc-brightgreen)](https://www.kaggle.com/datasets/anilmittal/ntl-inhouse-two-stage-lora24)
-[![Unit Tests](https://img.shields.io/badge/Unit%20Tests-97%20Passed%20(100%25)-brightgreen)](#)
+[![Models](https://img.shields.io/badge/5--Paradigm%20Ensemble-Qwen3--14B--v2%20%7C%20Qwen3--8B%20%7C%20BGE--M3%20%7C%20DeBERTa--v3%20%7C%20LinearSVC-orange)](#)
+[![In-House Checkpoint](https://img.shields.io/badge/In--House%2014B--v2-58.17%25%20Solo%20Sinkhorn-brightgreen)](https://www.kaggle.com/datasets/anilmittal/ntl-inhouse-qwen3-14b-v2-s1best-s2frozen)
+[![Unit Tests](https://img.shields.io/badge/Unit%20Tests-182%20Passed%20(100%25)-brightgreen)](#)
 [![Training Guide](https://img.shields.io/badge/Guide-TRAINING.md-purple)](TRAINING.md)
 [![Masterclass](https://img.shields.io/badge/Tutorial-TUTORIAL.md-blue)](TUTORIAL.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](#)
 
 > *Given an anonymous text passage, can you identify which of 18 frontier LLMs wrote it?*
 
-**Name That LLM** is a competition-grade machine learning system built for the [Kaggle "Name That LLM"](https://www.kaggle.com/competitions/name-that-llm) challenge. It achieves **0.622 Balanced Accuracy** (SOTA on the public leaderboard) by combining deep neural representations, surface stylometry, spectral analysis, and exact combinatorial optimization into a single unified pipeline.
+**Name That LLM** is a competition-grade machine learning system built for the [Kaggle "Name That LLM"](https://www.kaggle.com/competitions/name-that-llm) challenge. In **v92** (`Ref 59249310`), it achieves **0.643 Balanced Accuracy on the Kaggle public leaderboard** — matching our heavy multi-checkpoint / specialist stack (`0.643`) using **only 5 distinct-paradigm models** (**one** `Qwen3-14B-v2` checkpoint, `Qwen3-8B v5`, `BGE-M3-v2`, `DeBERTa-v3-Large`, and `4-View LinearSVC`), `centered_head` activated strictly on shared prompt clusters, and a single final **Damped Sinkhorn** pass (`61.39%` Locked Bench-1800, `61.28%` 5-fold GroupKFold OOF).
 
-This README tells the story of *why* this problem is hard, *what* we discovered about how LLMs write, and *how* the pipeline solves it — step by step.
+This README tells the story of *why* this problem is hard, *what* we discovered about how LLMs write, and *how* the pipeline evolved from a 10-checkpoint two-tier stack to a streamlined **5-paradigm 0.643 ensemble**.
 
 ---
 
@@ -24,7 +24,7 @@ This README tells the story of *why* this problem is hard, *what* we discovered 
 3. [What We Discovered: Stylistic DNA & Distillation Lineages](#3-what-we-discovered-stylistic-dna--distillation-lineages)
 4. [The Hardest Part: Sister Model Collisions](#4-the-hardest-part-sister-model-collisions)
 5. [How We Solve It: The Pipeline](#5-how-we-solve-it-the-pipeline)
-6. [Step-by-Step Accuracy Lift: Building to 0.622](#6-step-by-step-accuracy-lift-building-to-0622)
+6. [V92 Production Ensemble (0.643 with 5 Models) & Pipeline Evolution](#6-v92-production-ensemble-0643-with-5-models--pipeline-evolution)
 7. [Technical Architecture Deep Dive](#7-technical-architecture-deep-dive)
 8. [Benchmark & Submission History](#8-benchmark--submission-history)
 9. [Approved Clean Datasets Standard (Strict Requirement)](#9-approved-clean-datasets-standard-strict-requirement)
@@ -52,7 +52,7 @@ You're given a text passage — an answer to a question, an essay, a creative pi
  Solo Artists (2):     kimi-k3 (Moonshot), qwen3.8-max (Alibaba)
 ```
 
-Random guessing yields $1/18 = 5.56\%$. Our system reaches **62.2%** — an $11.2\times$ lift. But getting there required understanding *why* some models are easy to tell apart while others are nearly impossible.
+Random guessing yields $1/18 = 5.56\%$. Our 5-model production system (**v92**) reaches **64.3% on the Kaggle public leaderboard** — an $11.6\times$ lift over random chance. But getting there required understanding *why* some models are easy to tell apart while others are nearly impossible.
 
 ---
 
@@ -150,7 +150,9 @@ The stubborn bottlenecks remain `glm-5.3` and `glm-5.3-flash`, which lose accura
 
 ## 5. How We Solve It: The Pipeline
 
-The production system is a **two-tier, memory-isolated ensemble** that combines four foundation model trunks, ten fine-tuned LoRA/encoder checkpoints, multi-pool lexical engines, within-prompt covariance analysis, exact combinatorial optimization, and Bayesian postprocessing:
+In **v92** (`configs/production_ensemble.json` `v3.0.0`), the production pipeline distills our earlier 10-checkpoint two-tier architecture down to a fast, clean **5-paradigm calibrated log-linear ensemble** (`Qwen3-14B-v2` + `Qwen3-8B v5` + `BGE-M3-v2` + `DeBERTa-v3-Large` + `4-View LinearSVC`), activating prompt-centered `centered_head` only on shared prompt clusters and finishing with **one Damped Sinkhorn pass (`alpha = 0.50`)** at the very end. Because all five models come from distinct architectures and training paradigms, v92 hits **0.643 on the Kaggle public leaderboard** — matching our heavy multi-checkpoint / specialist stack using a **single 14B trunk** (`qwen3_14b_inhouse_v2`).
+
+> *Historical architectural diagram from our heavy two-tier stack (v44–v80):*
 
 <p align="center">
   <img src="assets/inference_pipeline_architecture.jpg" alt="Inference Pipeline Architecture" width="750"/>
@@ -158,9 +160,30 @@ The production system is a **two-tier, memory-isolated ensemble** that combines 
 
 ---
 
-## 6. Step-by-Step Accuracy Lift: Building to 0.622
+## 6. V92 Production Ensemble (0.643 with 5 Models) & Pipeline Evolution
 
-Each layer of the pipeline contributes a measurable, independently validated improvement. Starting from random chance at 5.56%, here is how we climb to **62.2%**:
+### V92 Calibrated 5-Paradigm Ensemble (`configs/production_ensemble.json` `v3.0.0`)
+
+Fit via 5-fold `GroupKFold` (`lambda_reg = 0.20`) on **1,800 strictly unseen Bench-1800 holdout prompts** (`mean_T_global = 0.7837`, `mean_gw = 0.0`, single `damped_sinkhorn(alpha = 0.50)` pass):
+
+| Paradigm | Model / Checkpoint Key | Solo Bench-1800 (Raw → Sinkhorn) | Final Weight | Temperature (`T_m`) | Role in V92 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **14B Causal LLM (V2 Frozen Stage-2)** | `Qwen3-14B-v2` (`qwen3_14b_inhouse_v2`) | 56.56% → **58.17%** | **31.28%** | `0.9534` | `stage1_best` (27 layers, `clean_master_pool_v3`) + frozen-backbone Stage-2 `centered_head` (`twin_ratio = 0.15` on shared prompt clusters only; singletons stay plain) |
+| **8B Causal LLM (6-Fold Averaged)** | `qwen3_8b_v5` | 53.67% → **53.89%** | **29.11%** | `1.4794` | Independent 8B causal representation averaged across 6 fold LoRA adapters |
+| **Bi-Encoder + Ridge** | `BGE-M3-v2` (`bge_m3`) | 50.50% → **50.94%** | **20.45%** | `1.2747` | Drop-`<s>` 8-layer mean pool + baked `0.35` neural / `0.65` ridge classification head |
+| **Surface & N-Gram Stylometry** | `LinearSVC (4-View)` (`svc_4view`) | 40.72% → **41.11%** | **10.63%** | `0.2495` | 4-view TF-IDF LinearSVC (`char`, `word`, `shape`, `function + punctuation`) |
+| **Masked-LM Encoder** | `DeBERTa-v3-Large` (`deberta_p2`) | 45.56% → **47.44%** | **8.53%** | `1.9496` | Bidirectional 24-layer FP32 encoder providing orthogonal syntax/cadence calibration |
+
+| Metric (`Bench-1800` & Kaggle LB) | Old 6-Model Baseline (`v2.2.0`) | All-15 Backward Pruned (`8` Active Models) | **V92 5-Paradigm Ensemble (`v3.0.0`)** |
+| :--- | :---: | :---: | :---: |
+| **5-Fold OOF Raw BAcc (NLL)** | 59.72% (`1.1230`) | 60.67% (`1.1049`) | **60.00%** (`1.1200`) |
+| **5-Fold OOF Damped Sinkhorn** | 59.94% | 61.50% | **61.28%** |
+| **Locked Damped Sinkhorn (`NLL`)** | 59.89% (`1.0905`) | 61.22% (`1.0637`) | **61.39%** (`1.0705`) |
+| **Kaggle Public Leaderboard** | 0.637 (`58917607`) | — | **0.643** (`59249310` · only 5 models) |
+
+> **Why 5 distinct paradigms beat running all 15 candidates blindly:** Fitting L-BFGS / backward pruning over all 15 non-v1 candidates assigns ~70% combined weight to overlapping Qwen checkpoints and zeroes out `DeBERTa-v3-Large` (`0.0`), dropping Locked Bench-1800 from **61.39%** to **61.22%**. Enforcing one strong model per paradigm keeps orthogonal signal alive and matches our heavy `0.643` Kaggle LB benchmark with a single 14B trunk and zero specialist gates.
+
+### Historical Step-by-Step Accuracy Lift (Early Stack: Random 5.56% → 0.622 in v44)
 
 | Step | Component Added | What It Does | Lift ($\Delta$ BAcc) | Cumulative |
 | :---: | :--- | :--- | :---: | :---: |
@@ -196,32 +219,31 @@ The codebase lives in `src/namethatllm/` as a modular PyPA package with five dec
 - **Discrete Rule Extraction**: Strips fenced code blocks and returns structural `rule_flags_test (N, 4)`.
 
 ### Module 2: Multi-Trunk Neural Extractors (`neural_extractor.py`)
-- **4 Foundation Trunks**, 10 checkpoints total:
-  - Trunk 1 (Qwen3-14B): Part-2, Part-1, Two-Stage, v5 LoRA adapters
-  - Trunk 2 (Qwen2.5-14B): Part-2 LoRA
-  - Trunk 3 (Qwen3-8B): In-Style, Claude Head, Two-Stage, v5, In-House LoRA24
-  - Trunk 4 (DeBERTa-v3-large): Fine-tuned 24-layer encoder
-- **Live Accuracy Gating**: Each checkpoint must pass ≥ 50% BAcc on a validation split before entering the ensemble. In-House LoRA24 achieved **73.19%**.
-- **Dynamic bfloat16 Overflow Rescue**: Detects activation blowup (> 65,504) in deep layers and selectively recomputes affected rows.
+- **4 Active Production Checkpoints in V92** (`1` per neural paradigm):
+  - Trunk 1 (`Qwen3-14B`): `qwen3_14b_inhouse_v2` (`stage1_best` + frozen-backbone Stage-2 `centered_head`, 27 layers, `D = 40,960`)
+  - Trunk 3 (`Qwen3-8B`): `qwen3_8b_v5` (6-fold averaged LoRA adapters across folds `0..4` + full)
+  - Trunk 4 (`DeBERTa-v3-large`): `deberta_p2` (24-layer FP32 encoder)
+  - Trunk 8 (`BGE-M3`): `bge_m3` (`BGE-M3-v2` multi-layer drop-`<s>` pooling + fused neural/ridge head)
+- **Live Accuracy Gating & Verification**: Each candidate head is validated against canonical 18-class order (`Auto-align` where legacy checkpoints used alphabetical labels; `In-House` v2 checkpoints use canonical labels directly).
+- **Dynamic bfloat16 Overflow Rescue**: Detects activation blowup (> 65,504) in deep layers and selectively recomputes affected rows in `bfloat16`.
 - **Reversible LoRA**: In-place GPU merge ($W_{\text{eff}} = W_0 + \frac{\alpha}{r} BA$) with bit-exact CPU snapshot restoration to prevent cumulative FP16 drift.
 
 ### Module 3: wPCA, $2^{18}$ DP & Spectral Bank (`wpca_gaussian.py`, `spectral_bank.py`)
+- *(Used in earlier v40–v80 heavy stacks; bypassed automatically in **v92** via `models` gating to cut inference runtime and complexity.)*
 - **Within-Prompt Covariance (wPCA)**: Fits on 1,620 balanced rows (90 prompts × 18 classes). Prompt-mean subtraction isolates authorial style from topic semantics.
 - **Exact Author Posterior**: Forward-backward bitmask DP over all $2^{18} = 262,144$ author configurations, enforcing exactly one author per prompt.
 - **384-Dim Joint Spectral Bank**: Top-64 PCA components from 3 neural trunks with Ridge meta-classifier (0.6441 OOF BAcc).
 
-### Module 4: Fusion & Postprocessing (`postprocess.py`)
-- **Two-Tier Convex Blend**: $P_{\text{mix}} = 0.85 \cdot R_{\text{main}} + 0.15 \cdot P_{\text{comp}}$
-- **Claude Specialist Gate**: Mass-preserving probability refinement within Claude siblings.
-- **Typographic Curly-Quote Shield**: $-1.0$ log-penalty on Claude & GLM when curly quotes are detected (Rules 2–4 ablated after testing).
-- **300-Step Sinkhorn-Knopp**: Multiplicative dual-diagonal scaling to equalize all 18 class marginals.
+### Module 4: Calibrated Log-Linear Fusion & Postprocessing (`ablation.py`, `postprocess.py`)
+- **L2-Regularized Temperature-Scaled Log-Linear Pooling (`configs/production_ensemble.json`)**: Learns per-model temperatures $T_m$, simplex weights $w_m$, and global temperature $T_{\text{global}}$ via 5-fold `GroupKFold` L-BFGS optimization.
+- **Shared-Group-Only `centered_head`**: For `Qwen3-14B-v2`, blends multi-resolution prompt-centered logits (`0.50 / 0.30 / 0.20` over hybrid clusters at `0.85 / 0.72 / 0.60`, `twin_ratio = 0.15`) strictly on multi-sample prompt clusters; singletons remain 100% plain.
+- **Typographic Curly-Quote Shield**: $-1.0$ log-penalty on Claude & GLM when curly quotes are detected (no Claude specialist gate required in **v92**: `claude_specialist_weight = 0.0`).
+- **Final Damped Sinkhorn (`alpha = 0.50`, `iters = 100`)**: Single iterative row/column marginal balancing pass applied at the very end.
 
-### Module 5: Two-Stage LoRA Training (`trainer.py`)
-- **Cloud Training on Modal A100-80GB**: Qwen3-14B-Base (truncated to 27 layers) with FlashAttention-2, achieving ~800 passages/min.
-- **166k Clean Master Pool V2 (`local_data/clean_master_pool_v2.parquet`)**: Pristine, decontaminated pool (`166,346` rows) globally deduplicated with newline restoration, `prompt_canon` gap tracking, `source_fidelity` weighting, and 0% leakage into train/benchmark.
-- **Hard-Class Upweighting** ($1.40\times$) and **Sibling Margin Penalty Boosts** (Gemini Flash $1.5\times$, GPT-5.6 Triad $1.4\times$, GLM Sisters $1.4\times$).
-- **Stage 2**: Prompt-grouped fine-tuning with SupCon repulsion and Stochastic Weight Averaging.
-- **Inference-Compliant Export**: Produces `adapter/`, `heads.safetensors`, `meta.json`, `wPCA_bank.npz`, and 5-fold `stage2_cv_report.json`.
+### Module 5: Two-Stage LoRA Training (`trainer.py`, `modal_trainer.py`)
+- **Cloud Training on Modal A100-80GB / H100**: Qwen3-14B-Base (truncated to 27 layers) with FlashAttention-2 and Logit Adjustment (`tau = 1.0`).
+- **V2 Frozen-Backbone Stage 2 (`modal_stage2_frozen`)**: Resumes from `stage1_best`, freezes LoRA backbone + LayerNorms + `plain_head` bit-for-bit, trains regularized `centered_head` (`weight_decay = 0.05`, SWA) on prompt-centered groups, fits `wPCA_bank.npz`, and exports `adapter/`, `heads.safetensors`, `meta.json`, and GroupKFold OOF reports.
+- **Hard-Class Upweighting** ($1.40\times$) and **Sibling Margin Penalty Boosts** (`family_margin = 0.40`).
 
 ---
 
@@ -229,6 +251,13 @@ The codebase lives in `src/namethatllm/` as a modular PyPA package with five dec
 
 | Version | Ref | Public Score | Key Advancement |
 | :---: | :---: | :---: | :--- |
+| **v92** | `59249310` | **0.643** | **Streamlined 5-Paradigm Ensemble**: achieves **0.643** with **only 5 models** (`Qwen3-14B-v2` `s1best_s2frozen` + `qwen3_8b_v5` + `BGE-M3-v2` + `LinearSVC` + `DeBERTa-v3-Large`), group-only `centered_head`, zero specialist gates, single Damped Sinkhorn (`alpha=0.50`) |
+| **—** | `58917607` | **0.637** | Old 6-model calibrated ensemble baseline (`qwen3_14b_inhouse` + `p2` + `ts` + `qwen3_8b_v5` + `BGE-M3-v2` + `LinearSVC`) |
+| **V57 recheck** | `58462014` | **0.643** | Heavy multi-checkpoint + specialist stack verification |
+| **v80** | `58271433` | **0.600** | In-House 14B Plain Head + 4 specialist gates + Soft Sinkhorn |
+| **v58** | `57935764` | **0.644** | 4-family spectral gates + cavity repulsion + soft sinkhorn + typobayes + deberta twin |
+| **v57** | `57915394` | **0.646** | Heavy 6-fold averaging + multi-trunk stack + 0.7905 spectral OOF (peak prior multi-trunk score) |
+| **v55** | `57902758` | **0.645** | Multi-scale marginal lift + smooth NLL tie-breaker + v5 set |
 | **v48** | `57795094` | **0.621** | In-House LoRA24 activated (73.19% validation), 0.6441 Joint Spectral Bank OOF |
 | **v46** | `57774506` | **0.620** | Live accuracy gate, `heads.pt` auto-discovery |
 | **v45** | `57740226` | **0.621** | Unified Handwriting & Orthographic Rules, CPU snapshot isolation |
@@ -299,7 +328,7 @@ NameThatLLM/
 │   ├── trainer.py                       # Two-stage LoRA training engine
 │   ├── ablation.py                      # Zero-leakage holdout benchmarks
 │   └── pipeline.py                      # Top-level orchestrator
-└── tests/                               # 97 unit & integration tests (100% pass)
+└── tests/                               # 182 unit & integration tests (100% pass)
 ```
 
 ### Installation
@@ -311,44 +340,40 @@ pip install -e . --no-deps
 ### Running Tests
 
 ```bash
-python -m pytest tests -v
+pytest -q
 ```
 
-### Compiling Notebooks
+### Calibrating & Locking Ensemble Weights Locally
+
+```bash
+python scripts/evaluate_local.py --mode calibrate --cache-file kaggle_out_v88/local_eval_cache.npz --bge-preds reports/bge_v2_stage1_preds.npz --v2-preds local_data/qwen3_14b_v2_s1best_s2frozen_bench1800_preds.npz --v2-twin-ratio 0.15 --lam 0.20 --models "Qwen3-14B-v2" "qwen3_8b_v5" "BGE-M3-v2" "LinearSVC (4-View)" "DeBERTa-v3-Large" --lock-config
+```
+
+### Compiling Notebooks & Pushing to Kaggle
 
 ```bash
 # Compile all (submission + training)
 python scripts/compile_notebook.py --target all
 
-# Or individually
-python scripts/compile_notebook.py --target submission
-python scripts/compile_notebook.py --target training
+# Test, compile, and push submission kernel to Kaggle
+python scripts/push_submission.py
 ```
 
-### Pushing to Kaggle
+### Cloud Training on Modal (A100-80GB / H100)
 
 ```bash
-python -m kaggle kernels push -p kernels/submission
-python -m kaggle kernels push -p kernels/training
-```
-
-### Cloud Training on Modal (A100-80GB)
-
-```bash
-# 1. Sync data to cloud volume (syncs clean_master_pool.parquet)
-python -m modal run scripts/modal_trainer.py --mode sync
+# 1. Sync data to cloud volume
+python scripts/modal_trainer.py sync
 
 # 2. Smoke test (2 minutes on A100)
-python -m modal run scripts/modal_trainer.py --mode smoke
+python scripts/modal_trainer.py smoke
 
-# 3. Full champion training (detached)
-python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/train_qwen.json --profile modal_160k
+# 3. Full V2 Stage-1 training (detached) & frozen-backbone Stage-2 calibration
+python scripts/modal_trainer.py run --config configs/train_qwen.json --profile modal_160k --spawn
+python scripts/modal_trainer.py run --config configs/train_qwen.json --profile modal_stage2_frozen
 
-# 4. Family specialist training
-python -m modal run --detach scripts/modal_trainer.py --mode run --config configs/phase3_specialists.json
-
-# 5. Pull trained checkpoints locally
-python -m modal volume get ntl-checkpoints export_champion_qwen3_14b ./checkpoints/
+# 4. Pull trained checkpoint locally
+modal volume get ntl-checkpoints export_inhouse_qwen3_14b_v2_160k_s1best_s2frozen ./checkpoints/
 ```
 
 ---

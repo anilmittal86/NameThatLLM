@@ -307,7 +307,7 @@ def test_resolved_config_snapshot_and_trainer_cli(tmp_path: Path) -> None:
     assert captured["output_dir"] == "cli_out"
 
 
-def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides() -> None:
+def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides(tmp_path: Path) -> None:
     """Unified train_cloud_worker honors with_options, requested_gpu, and auto-precision (no forced bf16=True)."""
     import modal_trainer
     import namethatllm.trainer as trainer_mod
@@ -386,6 +386,104 @@ def test_modal_dispatcher_uses_with_options_and_forwards_profile_overrides() -> 
     assert captured_cfg["requested_gpu"] == "H100"
 
 
+    # Also verify compare-checkpoints and eval forwarding
+    with (
+        patch.object(modal_trainer, "repo_root", tmp_path),
+        patch.object(modal_trainer, "compare_checkpoints_worker") as mock_cmp,
+        patch.object(modal_trainer, "checkpoints_volume") as mock_vol,
+    ):
+        mock_cmp.remote.return_value = {
+            "report_dir": "/checkpoints/export_inhouse_qwen3_14b_v2_160k/reports",
+            "checkpoints": [
+                {
+                    "checkpoint_dir": "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+                    "plain_bacc": 0.5678,
+                    "plain_sinkhorn_bacc": 0.59,
+                    "plain_gem4_bacc": 0.60,
+                    "plain_sinkhorn_gem4_bacc": 0.62,
+                    "plain_37_38_acc": 0.60,
+                    "plain_sinkhorn_37_38_acc": 0.61,
+                }
+            ],
+        }
+        mock_vol.read_file.return_value = [b"{}"]
+        modal_trainer._dispatch_modal_command(
+            cmd="compare-checkpoints",
+            config="configs/train_qwen.json",
+            backbone="Qwen/Qwen2.5-0.5B",
+            eval_data="",
+            save_preds="",
+            family="all",
+            samples_per_class=0,
+            checkpoint_dirs=[
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_end",
+            ],
+        )
+        mock_cmp.remote.assert_called_once_with(
+            checkpoint_dirs=[
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_end",
+            ]
+        )
+
+    with (
+        patch.object(modal_trainer, "sync_specialists_worker") as mock_sync_spec,
+        patch.object(modal_trainer, "eval_cloud_worker") as mock_eval,
+    ):
+        mock_eval.remote.return_value = {"acc_plain": 0.56, "acc_plain_sinkhorn": 0.59, "acc_centered": 0.0, "acc_sinkhorn": 0.58}
+        modal_trainer._dispatch_modal_command(
+            cmd="eval",
+            config="configs/train_qwen.json",
+            backbone="Qwen/Qwen2.5-0.5B",
+            eval_data="",
+            save_preds="",
+            family="all",
+            samples_per_class=0,
+            checkpoint_dir="/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+            no_specialists=True,
+        )
+        mock_sync_spec.remote.assert_not_called()
+        mock_eval.remote.assert_called_once_with(
+            checkpoint_dir="/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+            texts=None,
+            labels=None,
+            groups=None,
+            eval_specialists=False,
+        )
+
+
+def test_modal_stage2_frozen_profile_loads() -> None:
+    """Verifies modal_stage2_frozen profile resolution against configs/train_qwen.json."""
+    cfg_dir = WORKSPACE_DIR / "configs"
+    cfg = load_training_config(cfg_dir / "train_qwen.json", profile="modal_stage2_frozen")
+    assert cfg["active_profile"] == "modal_stage2_frozen"
+    assert cfg["max_len"] == 512
+    assert cfg["fresh_init"] is False
+    assert cfg["resume_from_checkpoint"] == "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best"
+    assert cfg["stage1"]["enabled"] is False
+    assert cfg["stage1"]["eval_batch_size"] == 32
+    assert cfg["stage2"]["enabled"] is True
+    assert cfg["stage2"]["freeze_backbone"] is True
+    assert cfg["stage2"]["freeze_plain_head"] is True
+    assert cfg["hardware"]["gpu"] == "A100-80GB"
+
+
+def test_config_file_count_unchanged() -> None:
+    """Confirms configs/ still contains the exact 7 canonical JSON files."""
+    cfg_dir = WORKSPACE_DIR / "configs"
+    actual = sorted(p.name for p in cfg_dir.iterdir() if p.is_file())
+    assert actual == [
+        "export_embeddings.json",
+        "phase3_gates.json",
+        "phase3_specialists.json",
+        "production_ensemble.json",
+        "train_bge.json",
+        "train_deberta.json",
+        "train_qwen.json",
+    ]
+
+
 def test_modal_sync_flags_resolved_cfg_and_disable_final_norm_ast() -> None:
     """Verifies _sync_hardware_runtime_flags overwrite/bf16 preservation, resolved_cfg bypass, and _disable_final_norm calls."""
     import ast
@@ -428,6 +526,7 @@ def test_modal_sync_flags_resolved_cfg_and_disable_final_norm_ast() -> None:
     fn_nodes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     expected_norm_calls = {
         "eval_cloud_worker": ["base_model", "base_8b"],
+        "compare_checkpoints_worker": ["base_model"],
         "reexport_heads_worker": ["base_model"],
         "train_family_gate_worker": ["base_model"],
     }

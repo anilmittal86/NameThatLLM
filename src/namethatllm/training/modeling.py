@@ -289,6 +289,8 @@ def _get_loraplus_param_groups(
     lr_head: float,
     lora_plus_ratio: float = 2.5,
     include_centered_head: bool = False,
+    include_plain_head: bool = True,
+    include_norms: bool = True,
 ) -> list[dict[str, Any]]:
     """Builds LoRA+ asymmetric parameter groups with higher learning rate on lora_B."""
     lora_a_params = []
@@ -305,9 +307,13 @@ def _get_loraplus_param_groups(
         else:
             other_backbone_params.append(param)
 
-    head_params = list(model.norms.parameters()) + list(model.plain_head.parameters())
+    head_params: list[nn.Parameter] = []
+    if include_norms:
+        head_params += [p for p in model.norms.parameters() if p.requires_grad]
+    if include_plain_head:
+        head_params += [p for p in model.plain_head.parameters() if p.requires_grad]
     if include_centered_head and hasattr(model, "centered_head"):
-        head_params += list(model.centered_head.parameters())
+        head_params += [p for p in model.centered_head.parameters() if p.requires_grad]
 
     groups = []
     if lora_a_params:

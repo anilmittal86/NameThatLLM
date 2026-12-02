@@ -313,6 +313,60 @@ def _combine_plain_and_twin_lp(
         out[has_twin] = (float(w_plain) * lp_p[has_twin] + float(w_twin) * lp_t) / w_tot
     return out.astype(np.float32)
 
+
+def load_bge_v2_blend_logits(
+    bge_preds_path: str | Path,
+    y_expected: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Load and scale-match BGE-M3 v2 (0.35 neural + 0.65 ridge) benchmark logits."""
+    with np.load(bge_preds_path, allow_pickle=True) as z:
+        if y_expected is not None and "y_bench" in z and not np.array_equal(y_expected, z["y_bench"]):
+            raise ValueError("Benchmark label mismatch between cache and BGE-M3 v2 predictions.")
+        ln = z["bench_neural_logits"].astype(np.float64)
+        lr = z["bench_ridge_logits"].astype(np.float64)
+    lr_scaled = (lr - lr.mean()) * (ln.std() / max(float(lr.std()), 1e-12))
+    return 0.35 * ln + 0.65 * lr_scaled
+
+
+def load_v2_multires_log_probs(
+    v2_preds_path: str | Path,
+    twin_ratio: float = 0.15,
+    y_expected: Optional[np.ndarray] = None,
+    weights: Tuple[float, float, float] = (0.50, 0.30, 0.20),
+    res_keys: Tuple[str, str, str] = ("085", "072", "060"),
+) -> np.ndarray:
+    """Load plain + active-group-only multi-resolution centered log-probs for Qwen3-14B-v2."""
+    with np.load(v2_preds_path, allow_pickle=True) as z:
+        if y_expected is not None and "labels" in z and not np.array_equal(y_expected, z["labels"]):
+            raise ValueError("Benchmark label mismatch between cache and Qwen3-14B-v2 predictions.")
+        lp_plain = log_softmax(z["logits_plain"].astype(np.float64), axis=1)
+        P_mr = np.zeros_like(lp_plain, dtype=np.float64)
+        w_sum = np.zeros(len(lp_plain), dtype=np.float64)
+        has_any_mr = False
+        for w, rk in zip(weights, res_keys):
+            lp_key = f"centered_lp_groups_{rk}"
+            act_key = f"centered_active_groups_{rk}"
+            if lp_key in z and act_key in z:
+                has_any_mr = True
+                act = z[act_key].astype(bool)
+                if act.any():
+                    P_mr[act] += float(w) * softmax(z[lp_key][act].astype(np.float64), axis=1)
+                    w_sum[act] += float(w)
+        lp_twin: Optional[np.ndarray] = None
+        if has_any_mr:
+            act_mr = w_sum > 0.0
+            lp_twin = np.zeros_like(lp_plain, dtype=np.float64)
+            if act_mr.any():
+                lp_twin[act_mr] = np.log(np.clip(P_mr[act_mr] / w_sum[act_mr][:, None], 1e-9, 1.0))
+        elif "logits_centered" in z:
+            lc = z["logits_centered"].astype(np.float64)
+            act = z["centered_active"].astype(bool) if "centered_active" in z else (np.ptp(lc, axis=1) > 1e-6)
+            lp_twin = np.zeros_like(lp_plain, dtype=np.float64)
+            if act.any():
+                lp_twin[act] = log_softmax(lc[act], axis=1)
+    tr = float(twin_ratio)
+    return _combine_plain_and_twin_lp(lp_plain, lp_twin, max(0.0, 1.0 - tr), tr).astype(np.float64)
+
 def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.DataFrame, Path]:
     """
     Executes the complete production or smoke-test submission pipeline.
@@ -525,6 +579,9 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             t_w = float(m_entry.get("twin_weight", 0.0))
             if p_w + t_w > 0.0:
                 return t_w / (p_w + t_w)
+        twin_ratios = cfg.get("twin_ratios", {})
+        if isinstance(twin_ratios, dict) and model_key in twin_ratios:
+            return float(twin_ratios[model_key])
         return float(default)
 
     def get_model_spec(model_key: str, param: str, default: Any = 0.0) -> Any:
@@ -993,6 +1050,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
         base_q3_14b = verified_bases.get("qwen3_14b") or find_base_model(input_dir, "qwen3", 5120, 40)
         q3_14b_specs = [
             ("qwen3_14b_p2", "Qwen3-14B Part-2", 27, [2, 4, 6, 9, 13, 17, 22, 27], 0.54, "q3_14b", 0.38, 1.00, 0.10, False, True),
+            ("qwen3_14b_inhouse_v2", "Qwen3-14B-v2", 27, [2, 4, 6, 9, 13, 17, 22, 27], 0.34, "qwen3_14b_inhouse_v2", 0.10, 1.00, 0.10, False, False),
             ("qwen3_14b_inhouse", "qwen3_14b_inhouse", 24, [2, 4, 6, 8, 12, 16, 20, 24], 0.45, None, 0.10, 0.50, 0.25, True, False),
             ("qwen3_14b_ts", "qwen3_14b_ts", 24, [2, 4, 6, 8, 12, 16, 20, 24], 0.45, "q3_14b_ts", 0.10, 0.50, 0.25, True, False),
             ("qwen3_14b_v5", "qwen3_14b_v5", 24, [2, 4, 6, 8, 12, 16, 20, 24], 0.45, "q3_14b_ts", 0.10, 0.50, 0.25, True, False),

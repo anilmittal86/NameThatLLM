@@ -807,50 +807,96 @@ def _compute_feature_geometry(
     # Remove common-direction anisotropy cone before computing class residual geometry
     Z_centered = Z_safe - Z_safe.mean(axis=0, keepdims=True)
     num_c = len(class_labels)
-    raw_centroids = np.zeros((num_c, total_dim), dtype=np.float64)
     centroids = np.zeros((num_c, total_dim), dtype=np.float64)
-    class_masks: list[np.ndarray] = []
     present_mask = np.zeros(num_c, dtype=bool)
     for c_idx in range(num_c):
         m = y_true == c_idx
-        class_masks.append(m)
         if m.any():
             present_mask[c_idx] = True
             mu_c = Z_centered[m].mean(axis=0)
-            raw_centroids[c_idx] = mu_c
             centroids[c_idx] = mu_c / max(float(np.linalg.norm(mu_c)), 1e-12)
     sim_matrix = centroids @ centroids.T
 
-    # Pairwise 1D Fisher Separability (d') on global-mean-centered Z_centered
+    # Pairwise 5-Fold Stratified OOF Signed 1D Separability (d') on fold-centered Z_safe
     sep_rows: list[dict[str, Any]] = []
     present_indices = [idx for idx in range(num_c) if present_mask[idx]]
-    for c_idx, cname in enumerate(class_labels):
-        m_i = class_masks[c_idx]
-        if not m_i.any() or len(present_indices) < 2:
-            sep_rows.append({"idx": c_idx, "model": cname, "d_prime": 0.0, "nearest_confuser": cname})
-            continue
-        diffs = raw_centroids[c_idx][None, :] - raw_centroids
-        norms = np.linalg.norm(diffs, axis=1, keepdims=True) + 1e-8
-        u_mat = diffs / norms
-        proj_all = Z_centered @ u_mat.T
-        best_d = float("inf")
-        best_j = c_idx
-        for j_idx in present_indices:
-            if j_idx == c_idx:
+    use_oof = n_splits >= 2 and len(present_indices) >= 2
+    if use_oof:
+        scores_i: dict[tuple[int, int], list[np.ndarray]] = {}
+        scores_j: dict[tuple[int, int], list[np.ndarray]] = {}
+        for pos, i in enumerate(present_indices):
+            for j in present_indices[pos + 1 :]:
+                scores_i[(i, j)] = []
+                scores_j[(i, j)] = []
+
+        skf_sep = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+        for tr_i, val_i in skf_sep.split(Z_safe, y_true):
+            tr_mean = Z_safe[tr_i].mean(axis=0, keepdims=True)
+            Z_tr_c = Z_safe[tr_i] - tr_mean
+            Z_val_c = Z_safe[val_i] - tr_mean
+            y_tr = y_true[tr_i]
+            y_val = y_true[val_i]
+
+            mu_tr = np.zeros((num_c, total_dim), dtype=np.float64)
+            for c_idx in present_indices:
+                m_c = y_tr == c_idx
+                if m_c.any():
+                    mu_tr[c_idx] = Z_tr_c[m_c].mean(axis=0)
+            mu_sq = np.sum(mu_tr * mu_tr, axis=1)
+
+            dist_mat = np.zeros((num_c, num_c), dtype=np.float64)
+            for pos, i in enumerate(present_indices):
+                for j in present_indices[pos + 1 :]:
+                    dist_mat[i, j] = float(np.linalg.norm(mu_tr[i] - mu_tr[j]))
+
+            G_val = Z_val_c @ mu_tr.T
+            val_masks = {c_idx: (y_val == c_idx) for c_idx in present_indices}
+            for pos, i in enumerate(present_indices):
+                m_val_i = val_masks[i]
+                for j in present_indices[pos + 1 :]:
+                    denom_u = dist_mat[i, j] + 1e-8
+                    shift_ij = 0.5 * (mu_sq[i] - mu_sq[j])
+                    s_ij = (G_val[:, i] - G_val[:, j] - shift_ij) / denom_u
+                    if m_val_i.any():
+                        scores_i[(i, j)].append(s_ij[m_val_i])
+                    m_val_j = val_masks[j]
+                    if m_val_j.any():
+                        scores_j[(i, j)].append(s_ij[m_val_j])
+
+        d_mat = np.zeros((num_c, num_c), dtype=np.float64)
+        for pos, i in enumerate(present_indices):
+            for j in present_indices[pos + 1 :]:
+                si = np.concatenate(scores_i[(i, j)]) if scores_i[(i, j)] else np.empty(0, dtype=np.float64)
+                sj = np.concatenate(scores_j[(i, j)]) if scores_j[(i, j)] else np.empty(0, dtype=np.float64)
+                if len(si) > 0 and len(sj) > 0:
+                    var_i = float(si.var(ddof=1)) if len(si) > 1 else 0.0
+                    var_j = float(sj.var(ddof=1)) if len(sj) > 1 else 0.0
+                    d_ij = (float(si.mean()) - float(sj.mean())) / math.sqrt(0.5 * (var_i + var_j) + 1e-8)
+                else:
+                    d_ij = 0.0
+                d_mat[i, j] = d_ij
+                d_mat[j, i] = d_ij
+
+        for c_idx, cname in enumerate(class_labels):
+            if not present_mask[c_idx]:
+                sep_rows.append({"idx": c_idx, "model": cname, "d_prime": 0.0, "nearest_confuser": cname})
                 continue
-            proj_i = proj_all[m_i, j_idx]
-            proj_j = proj_all[class_masks[j_idx], j_idx]
-            denom = math.sqrt(0.5 * (float(proj_i.var()) + float(proj_j.var())) + 1e-8)
-            d_val = abs(float(proj_i.mean()) - float(proj_j.mean())) / denom
-            if d_val < best_d:
-                best_d = d_val
-                best_j = j_idx
-        sep_rows.append({
-            "idx": c_idx,
-            "model": cname,
-            "d_prime": float(best_d if math.isfinite(best_d) else 0.0),
-            "nearest_confuser": class_labels[best_j],
-        })
+            best_j = min((j for j in present_indices if j != c_idx), key=lambda j: d_mat[c_idx, j])
+            d_best = float(d_mat[c_idx, best_j])
+            sep_rows.append({
+                "idx": c_idx,
+                "model": cname,
+                "d_prime": float(d_best if math.isfinite(d_best) else 0.0),
+                "nearest_confuser": class_labels[best_j],
+            })
+    else:
+        for c_idx, cname in enumerate(class_labels):
+            if present_mask[c_idx] and len(present_indices) >= 2:
+                best_j = max((j for j in present_indices if j != c_idx), key=lambda j: float(sim_matrix[c_idx, j]))
+                nearest = class_labels[best_j]
+            else:
+                nearest = cname
+            sep_rows.append({"idx": c_idx, "model": cname, "d_prime": 0.0, "nearest_confuser": nearest})
 
     return {
         "total_dim": int(total_dim),
@@ -861,6 +907,8 @@ def _compute_feature_geometry(
         "layer_rows": layer_rows,
         "centroid_sim_matrix": sim_matrix,
         "separation_rows": sep_rows,
+        "separation_method": "oof_stratified_kfold" if use_oof else "insufficient_samples",
+        "separation_n_splits": int(n_splits),
     }
 
 
@@ -1221,15 +1269,20 @@ def _plot_feature_separation(out_path: Path, sep_rows: list[dict[str, Any]]) -> 
         ax.invert_yaxis()
         ax.axvline(0.8, color=PALETTE[3], linestyle="--", linewidth=1.2, label="d' = 0.8 (Overlap threshold)")
         ax.axvline(1.5, color=PALETTE[0], linestyle="--", linewidth=1.2, label="d' = 1.5 (Strong separation)")
+        min_d = float(d_vals.min(initial=0.0))
         max_d = float(d_vals.max(initial=0.0))
-        x_lim = max(2.0, max_d * 1.42)
+        x_min = min(0.0, min_d - 0.15)
+        x_max = max(2.0, max_d * 1.42)
+        if x_min < 0.0:
+            ax.axvline(0.0, color=MUTED_COLOR, linewidth=0.9)
+        x_span = x_max - x_min
         for i, r in enumerate(rows_sorted):
-            ax.text(float(r["d_prime"]) + 0.015 * x_lim, y_pos[i], f"d'={r['d_prime']:.2f} vs {r['nearest_confuser']}", va="center", fontsize=7.8, color=TEXT_COLOR)
+            ax.text(max(float(r["d_prime"]), 0.0) + 0.015 * x_span, y_pos[i], f"d'={r['d_prime']:.2f} vs {r['nearest_confuser']}", va="center", fontsize=7.8, color=TEXT_COLOR)
         ax.set_yticks(y_pos)
         ax.set_yticklabels(names, fontsize=8.5, color=TEXT_COLOR)
-        ax.set_xlim(0.0, x_lim)
-        ax.set_xlabel("1D Fisher Separability (d' vs. Nearest Confuser)", fontsize=9.5, color=TEXT_COLOR)
-        ax.set_title("Per-Class 1D Fisher Separability (d') on Centered Embeddings", fontsize=10.5, fontweight="bold", color=TEXT_COLOR)
+        ax.set_xlim(x_min, x_max)
+        ax.set_xlabel("5-Fold OOF 1D Separability (d' vs. Nearest Confuser)", fontsize=9.5, color=TEXT_COLOR)
+        ax.set_title("Per-Class 5-Fold OOF 1D Separability (d') on Centered Embeddings", fontsize=10.5, fontweight="bold", color=TEXT_COLOR)
         ax.legend(loc="lower right", frameon=True, facecolor=BG_COLOR, edgecolor=GRID_COLOR, fontsize=8.5)
         _apply_ax_style(ax, grid_axis="x")
         fig.tight_layout()
@@ -1778,7 +1831,7 @@ def generate_run_reports(
         _plot_feature_separation(charts_dir / "04_feature_separation.png", feat_geo["separation_rows"])
         _plot_layer_target_signal(charts_dir / "05_layer_target_signal.png", feat_geo["layer_rows"])
     else:
-        feat_geo = {"total_dim": int(mod_ctx.get("total_dim", 0)), "non_finite_count": 0, "dead_dims": 0, "mean_l2_norm": 0.0, "is_global_l2": False, "layer_rows": [], "separation_rows": []}
+        feat_geo = {"total_dim": int(mod_ctx.get("total_dim", 0)), "non_finite_count": 0, "dead_dims": 0, "mean_l2_norm": 0.0, "is_global_l2": False, "layer_rows": [], "separation_rows": [], "separation_method": "unavailable", "separation_n_splits": 0}
         _save_placeholder_chart(charts_dir / "03_centroid_similarity.png", "18x18 Class Centroid Cosine Similarity", "Z_eval embeddings not available.")
         _save_placeholder_chart(charts_dir / "04_feature_separation.png", "Per-Class Feature Separation", "Z_eval embeddings not available.")
         _save_placeholder_chart(charts_dir / "05_layer_target_signal.png", "Per-Layer Target Signal & Stability", "Z_eval embeddings not available.")
@@ -2047,6 +2100,8 @@ def generate_run_reports(
             "non_finite_count": feat_geo["non_finite_count"],
             "dead_dims": feat_geo["dead_dims"],
             "layers": feat_geo["layer_rows"],
+            "separation_rows": feat_geo["separation_rows"],
+            "separation_n_splits": feat_geo.get("separation_n_splits", 0),
         },
         "health": health,
         "headline": {

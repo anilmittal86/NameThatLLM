@@ -21,7 +21,17 @@ src_dir = repo_root / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
-from namethatllm.training.config_loader import extract_modal_hardware_options, load_training_config, serialize_resolved_config
+try:
+    from namethatllm.training.config_loader import (
+        extract_modal_hardware_options,
+        load_training_config,
+        serialize_resolved_config,
+    )
+except ImportError:
+    # Minimal data_image containers lack heavy ML deps imported by namethatllm.__init__
+    extract_modal_hardware_options = None  # type: ignore[assignment]
+    load_training_config = None  # type: ignore[assignment]
+    serialize_resolved_config = None  # type: ignore[assignment]
 
 try:
     import modal
@@ -70,23 +80,32 @@ def download_run_reports(
 
 
 def _configure_kaggle_auth() -> None:
-    """Writes Kaggle auth files from KAGGLE_KEY env / Modal secret without hardcoded credentials."""
-    kg_token = os.environ.get("KAGGLE_KEY") or os.environ.get("KAGGLE_API_TOKEN")
-    if not kg_token:
+    """Writes Kaggle auth files from KAGGLE_KEY/KAGGLE_API_TOKEN env / Modal secret without hardcoded credentials."""
+    kg_api_tok = os.environ.get("KAGGLE_API_TOKEN")
+    kg_key = os.environ.get("KAGGLE_KEY") or os.environ.get("key")
+    kg_user = os.environ.get("KAGGLE_USERNAME") or os.environ.get("username") or "anilmittal"
+    if not (kg_api_tok or kg_key):
         raise RuntimeError(
-            "Missing Kaggle API key: configure Modal Secret 'kaggle-secret' (KAGGLE_KEY / KAGGLE_USERNAME) "
-            "or set the KAGGLE_KEY environment variable."
+            "Missing Kaggle API key: configure Modal Secret 'kaggle-secret' (KAGGLE_KEY / KAGGLE_API_TOKEN / key and "
+            "KAGGLE_USERNAME / username) or set the KAGGLE_KEY environment variable."
         )
-    kg_user = os.environ.get("KAGGLE_USERNAME", "anilmittal")
     kg_dir = Path.home() / ".kaggle"
     kg_dir.mkdir(parents=True, exist_ok=True)
     tok_p = kg_dir / "access_token"
-    tok_p.write_text(kg_token, encoding="utf-8")
-    tok_p.chmod(0o600)
     cfg_p = kg_dir / "kaggle.json"
-    cfg_p.write_text(json.dumps({"username": kg_user, "key": kg_token}), encoding="utf-8")
-    cfg_p.chmod(0o600)
-    os.environ["KAGGLE_API_TOKEN"] = kg_token
+    if kg_api_tok or (kg_key and len(str(kg_key).strip()) > 40):
+        tok_val = str(kg_api_tok or kg_key)
+        tok_p.write_text(tok_val, encoding="utf-8")
+        tok_p.chmod(0o600)
+        os.environ["KAGGLE_API_TOKEN"] = tok_val
+    else:
+        os.environ.pop("KAGGLE_API_TOKEN", None)
+        if tok_p.exists():
+            tok_p.unlink()
+        cfg_p.write_text(json.dumps({"username": kg_user, "key": str(kg_key)}), encoding="utf-8")
+        cfg_p.chmod(0o600)
+        os.environ["KAGGLE_USERNAME"] = kg_user
+        os.environ["KAGGLE_KEY"] = str(kg_key)
 
 
 def _parse_modal_override_arg(override: str | list[str] | None) -> list[str] | None:
@@ -236,6 +255,7 @@ if modal is not None:
     data_image = (
         modal.Image.debian_slim(python_version="3.11")
         .pip_install("kaggle", "six", "pandas", "pyarrow", "fastparquet")
+        .add_local_python_source("namethatllm")
     )
 
     @app.function(
@@ -318,12 +338,21 @@ if modal is not None:
     def push_kaggle_dataset_worker(
         checkpoint_dir: str = "/checkpoints/export_champion_qwen3_14b",
         heads_bytes: bytes | None = None,
+        dataset_id: str | None = None,
+        dataset_title: str | None = None,
+        version_notes: str | None = None,
     ) -> str:
-        """Pushes the export_champion_qwen3_14b checkpoint to Kaggle dataset anilmittal/ntl-inhouse-two-stage-lora24."""
+        """Uploads a Modal /checkpoints directory to a Kaggle dataset (create if new, else version)."""
+        import shutil
         import subprocess
         from pathlib import Path
 
         ckpt = Path(checkpoint_dir)
+        eff_id = dataset_id or "anilmittal/ntl-inhouse-two-stage-lora24"
+        eff_title = dataset_title or "NTL In-House Two-Stage LoRA24"
+        eff_notes = version_notes or "Update Modal checkpoint dataset"
+        is_legacy_v1 = eff_id == "anilmittal/ntl-inhouse-two-stage-lora24"
+
         if heads_bytes is not None:
             heads_p = ckpt / "heads.safetensors"
             print(f"[Modal Kaggle Push] Writing {len(heads_bytes):,} bytes to {heads_p}...")
@@ -333,35 +362,64 @@ if modal is not None:
 
         _configure_kaggle_auth()
 
-        meta_p = ckpt / "dataset-metadata.json"
-        if not meta_p.exists():
-            meta_content = '{"title": "NTL In-House Two-Stage LoRA24", "id": "anilmittal/ntl-inhouse-two-stage-lora24", "licenses": [{"name": "CC0-1.0"}]}'
-            meta_p.write_text(meta_content, encoding="utf-8")
+        if is_legacy_v1:
+            meta_p = ckpt / "dataset-metadata.json"
+            if not meta_p.exists():
+                meta_content = json.dumps({"title": eff_title, "id": eff_id, "licenses": [{"name": "CC0-1.0"}]})
+                meta_p.write_text(meta_content, encoding="utf-8")
 
-        # Ensure the 4 family specialist gates are copied into family_gates/
-        import shutil
-        gates_dst = ckpt / "family_gates"
-        gates_dst.mkdir(parents=True, exist_ok=True)
-        for g_name in ["export_gemini_gate_clean", "export_glm_gate_clean", "export_gpt_gate_clean", "export_claude_gate_clean"]:
-            src_g = Path("/checkpoints") / g_name
-            dst_g = gates_dst / g_name
-            dst_g.mkdir(parents=True, exist_ok=True)
-            for fname in ["heads.safetensors", "meta.json"]:
-                if (src_g / fname).exists():
-                    shutil.copy2(src_g / fname, dst_g / fname)
-        checkpoints_volume.commit()
-        print("[Modal Kaggle Push] Synced 4 family specialist gates to family_gates/ and committed volume.")
+            # Ensure the 4 family specialist gates are copied into family_gates/
+            gates_dst = ckpt / "family_gates"
+            gates_dst.mkdir(parents=True, exist_ok=True)
+            for g_name in ["export_gemini_gate_clean", "export_glm_gate_clean", "export_gpt_gate_clean", "export_claude_gate_clean"]:
+                src_g = Path("/checkpoints") / g_name
+                dst_g = gates_dst / g_name
+                dst_g.mkdir(parents=True, exist_ok=True)
+                for fname in ["heads.safetensors", "meta.json"]:
+                    if (src_g / fname).exists():
+                        shutil.copy2(src_g / fname, dst_g / fname)
+            checkpoints_volume.commit()
+            print("[Modal Kaggle Push] Synced 4 family specialist gates to family_gates/ and committed volume.")
+            upload_dir = ckpt
+        else:
+            upload_dir = Path("/tmp/kaggle_dataset_stage")
+            if upload_dir.exists():
+                shutil.rmtree(upload_dir, ignore_errors=True)
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            if (ckpt / "adapter").is_dir():
+                shutil.copytree(ckpt / "adapter", upload_dir / "adapter")
+            for fname in (
+                "adapter_model.safetensors",
+                "adapter_config.json",
+                "heads.safetensors",
+                "heads.pt",
+                "meta.json",
+                "resolved_config.json",
+                "wPCA_bank.npz",
+                "benchmark_1800_eval.json",
+                "stage2_cv_report.json",
+            ):
+                src_f = ckpt / fname
+                if src_f.is_file():
+                    shutil.copy2(src_f, upload_dir / fname)
+            meta_p = upload_dir / "dataset-metadata.json"
+            meta_p.write_text(json.dumps({"title": eff_title, "id": eff_id, "licenses": [{"name": "CC0-1.0"}]}, indent=2), encoding="utf-8")
 
-        print(f"[Modal Kaggle Push] Uploading dataset version from {ckpt}...")
-        res = subprocess.run(
-            ["kaggle", "datasets", "version", "-p", str(ckpt), "-m", "Add 4 in-house family specialist gates (Gemini, GLM, GPT, Claude)", "-r", "zip"],
-            capture_output=True,
-            text=True,
-        )
+        exists_chk = subprocess.run(["kaggle", "datasets", "status", eff_id], capture_output=True, text=True)
+        if exists_chk.returncode == 0:
+            print(f"[Modal Kaggle Push] Creating new version on existing dataset {eff_id} from {upload_dir}...")
+            cmd = ["kaggle", "datasets", "version", "-p", str(upload_dir), "-m", eff_notes, "-r", "zip"]
+        else:
+            print(f"[Modal Kaggle Push] Creating new Kaggle dataset {eff_id} from {upload_dir}...")
+            cmd = ["kaggle", "datasets", "create", "-p", str(upload_dir), "-r", "zip"]
+
+        res = subprocess.run(cmd, capture_output=True, text=True)
         print("stdout:", res.stdout)
         print("stderr:", res.stderr)
+        if not is_legacy_v1 and upload_dir.exists():
+            shutil.rmtree(upload_dir, ignore_errors=True)
         if res.returncode != 0:
-            raise RuntimeError(f"kaggle datasets version failed: {res.stderr}")
+            raise RuntimeError(f"kaggle dataset upload failed ({cmd[2]}): {res.stderr}\n{res.stdout}")
         return res.stdout
 
     @app.function(
@@ -675,8 +733,10 @@ if modal is not None:
         labels: list[int] | None = None,
         groups: list[Any] | None = None,
         eval_specialists: bool = True,
+        extra_groups: dict[str, list[Any]] | None = None,
     ) -> dict[str, Any]:
         """Runs fast inference on holdout texts using the champion checkpoint on an A100 GPU."""
+        import functools
         import json
         import torch
         import numpy as np
@@ -685,6 +745,7 @@ if modal is not None:
         from transformers import AutoConfig, AutoTokenizer, AutoModel
         from safetensors import safe_open
         from namethatllm.config import LABELS
+        from namethatllm.neural_extractor import compute_centered_logits
         from namethatllm.trainer import (
             MultiLayerLoRAClassifier,
             _disable_final_norm,
@@ -781,7 +842,7 @@ if modal is not None:
         print(f"[Modal Eval] Extracting features Z_unseen on {len(texts)} holdout texts...")
         dummy_labels = [0] * len(texts)
         ds = TextSequenceDataset(texts, dummy_labels, None, tok, max_len=max_len, end_id=end_id)
-        loader = DataLoader(ds, batch_size=16, shuffle=False, collate_fn=collate_text_batch)
+        loader = DataLoader(ds, batch_size=32, shuffle=False, collate_fn=functools.partial(collate_text_batch, pad_token_id=end_id))
 
         Z_list = []
         with torch.no_grad():
@@ -810,6 +871,24 @@ if modal is not None:
             groups=groups,
             blend_centered=0.20,
         )
+
+        extra_centered: dict[str, Any] = {}
+        if extra_groups:
+            for g_name, g_vals in extra_groups.items():
+                if len(g_vals) == len(Z_unseen):
+                    lp_c, valid_mask = compute_centered_logits(Z_unseen, np.asarray(g_vals), W_c, b_c, classes)
+                    grp_res = compute_grouped_inference_logits(
+                        Z_unseen,
+                        plain_weight=W_p,
+                        plain_bias=b_p,
+                        centered_weight=W_c,
+                        centered_bias=b_c,
+                        groups=g_vals,
+                        blend_centered=0.20,
+                    )
+                    extra_centered[f"centered_lp_{g_name}"] = lp_c.astype(np.float32).tolist()
+                    extra_centered[f"centered_active_{g_name}"] = valid_mask.astype(bool).tolist()
+                    extra_centered[f"grouped_centered_logits_{g_name}"] = grp_res["logits_centered"].astype(np.float32).tolist()
 
         acc_plain = 0.0
         acc_centered = 0.0
@@ -1160,7 +1239,267 @@ if modal is not None:
             "spec_classes_gpt": specialist_classes.get("gpt", []),
             "spec_classes_claude": specialist_classes.get("claude", []),
             "classes": classes,
+            "extra_centered": extra_centered,
         }
+
+    @app.function(
+        gpu="A100-80GB:1",
+        timeout=1200,
+        image=trainer_image,
+        volumes={
+            "/checkpoints": checkpoints_volume,
+            "/datasets": datasets_volume,
+        },
+    )
+    def compare_checkpoints_worker(
+        checkpoint_dirs: list[str],
+        eval_path: str = "/datasets/clean_benchmark_1800_rows.parquet",
+        batch_size: int = 32,
+        report_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluates multiple Stage-1 checkpoints on Bench-1800 inside one GPU container (Plain vs. Plain + Sinkhorn)."""
+        import functools
+        import gc
+        import json
+        import numpy as np
+        import pandas as pd
+        import torch
+        from pathlib import Path
+        from peft import PeftModel
+        from safetensors import safe_open
+        from torch.utils.data import DataLoader
+        from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+        from namethatllm.config import LABELS
+        from namethatllm.postprocess import apply_prior_and_sinkhorn
+        from namethatllm.trainer import (
+            MultiLayerLoRAClassifier,
+            TextSequenceDataset,
+            _disable_final_norm,
+            collate_text_batch,
+        )
+        from namethatllm.training.evaluation import compute_detailed_metrics
+
+        if not checkpoint_dirs:
+            raise ValueError("checkpoint_dirs must contain at least one checkpoint directory.")
+
+        eval_p = Path(eval_path)
+        df_eval = pd.read_parquet(eval_p) if str(eval_p).endswith(".parquet") else pd.read_csv(eval_p)
+        texts = df_eval["text"].astype(str).tolist()
+        models_col = df_eval["model"].astype(str).tolist()
+
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        loaded_backbone: str | None = None
+        loaded_keep: int | None = None
+        loaded_tok_key: tuple[str, int, int] | None = None
+        base_model = None
+        tok = None
+        loader = None
+
+        comparisons: list[dict[str, Any]] = []
+        md_lines = [
+            "# Stage-1 Checkpoint Comparison (Plain vs. Plain + Sinkhorn)",
+            "",
+            f"* **Eval Dataset:** `{eval_path}` (`N={len(texts)}`)",
+            "",
+            "## 1. Summary",
+            "",
+            "| Checkpoint | Plain BAcc | Plain NLL | Plain+Sinkhorn BAcc | Delta | Plain Gem4 | Sinkhorn Gem4 | Plain 3.7v3.8 | Sinkhorn 3.7v3.8 | ZeroRec (P / S) |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ]
+
+        for ckpt_str in checkpoint_dirs:
+            ckpt = Path(ckpt_str)
+            meta_p = ckpt / "meta.json"
+            meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
+            cfg_m = meta.get("cfg", {})
+            bb_name = str(meta.get("backbone") or cfg_m.get("backbone") or "Qwen/Qwen3-14B-Base")
+            keep_layers = int(cfg_m.get("keep", 27))
+            layers = [int(x) for x in cfg_m.get("layers", [2, 4, 6, 9, 13, 17, 22, 27])]
+            max_len = int(cfg_m.get("max_len", 512))
+            end_id = int(cfg_m.get("end_token_id", 151643))
+            classes = list(meta.get("classes") or LABELS)
+
+            if tok is None or bb_name != loaded_backbone:
+                tok = AutoTokenizer.from_pretrained(bb_name, trust_remote_code=True, use_fast=True)
+                if tok.pad_token is None:
+                    tok.pad_token = tok.eos_token
+
+            tok_key = (bb_name, max_len, end_id)
+            if loader is None or tok_key != loaded_tok_key:
+                ds = TextSequenceDataset(texts, [0] * len(texts), None, tok, max_len=max_len, end_id=end_id)
+                collate_fn = functools.partial(collate_text_batch, pad_token_id=end_id)
+                loader = DataLoader(ds, batch_size=int(batch_size), shuffle=False, collate_fn=collate_fn)
+                loaded_tok_key = tok_key
+
+            if base_model is None or (bb_name, keep_layers) != (loaded_backbone, loaded_keep):
+                if base_model is not None:
+                    del base_model
+                    torch.cuda.empty_cache()
+                    gc.collect()
+                base_cfg = AutoConfig.from_pretrained(bb_name, trust_remote_code=True)
+                base_cfg.num_hidden_layers = keep_layers
+                base_cfg.use_cache = False
+                if getattr(base_cfg, "layer_types", None) is not None:
+                    base_cfg.layer_types = base_cfg.layer_types[:keep_layers]
+                print(f"[Compare Checkpoints] Loading base model {bb_name} (keep={keep_layers}, max_len={max_len}) in BF16/FA2...")
+                base_model = AutoModel.from_pretrained(
+                    bb_name,
+                    config=base_cfg,
+                    torch_dtype=torch.bfloat16,
+                    trust_remote_code=True,
+                    attn_implementation="flash_attention_2",
+                ).to(device)
+                _disable_final_norm(base_model)
+                loaded_backbone = bb_name
+                loaded_keep = keep_layers
+
+            lab_map = {name: i for i, name in enumerate(classes)}
+            y_true = np.array([lab_map[m] for m in models_col], dtype=np.int64)
+
+            adapter_dir = ckpt / "adapter"
+            peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir), is_trainable=False) if adapter_dir.exists() else None
+            model = None
+            try:
+                bb_wrap = peft_model if peft_model is not None else base_model
+                model = MultiLayerLoRAClassifier(
+                    bb_wrap,
+                    hidden_size=int(base_model.config.hidden_size),
+                    layers=layers,
+                    num_classes=len(classes),
+                ).to(device)
+                heads_p = ckpt / "heads.safetensors"
+                if heads_p.exists():
+                    with safe_open(str(heads_p), framework="pt", device="cpu") as sf:
+                        sf_keys = set(sf.keys())
+                        for i in range(len(model.norms)):
+                            w_k = f"norms.{i}.weight"
+                            if w_k in sf_keys:
+                                model.norms[i].weight.data.copy_(sf.get_tensor(w_k).to(device))
+                            b_k = f"norms.{i}.bias"
+                            if b_k in sf_keys and hasattr(model.norms[i], "bias") and model.norms[i].bias is not None:
+                                model.norms[i].bias.data.copy_(sf.get_tensor(b_k).to(device))
+                        if "plain.weight" in sf_keys:
+                            model.plain_head.weight.data.copy_(sf.get_tensor("plain.weight").to(device))
+                        if "plain.bias" in sf_keys:
+                            model.plain_head.bias.data.copy_(sf.get_tensor("plain.bias").to(device))
+                        if "centered.weight" in sf_keys:
+                            model.centered_head.weight.data.copy_(sf.get_tensor("centered.weight").to(device))
+                        if "centered.bias" in sf_keys:
+                            model.centered_head.bias.data.copy_(sf.get_tensor("centered.bias").to(device))
+
+                model.eval()
+                logits_parts = []
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        for batch in loader:
+                            mb_ids = batch["input_ids"].to(device)
+                            mb_mask = batch["attention_mask"].to(device)
+                            max_l = max(int(mb_mask.sum(dim=1).max().item()), 2)
+                            z_b = model.forward_features(mb_ids[:, :max_l], mb_mask[:, :max_l], drop_first_token=True)
+                            lg_b = model.predict_plain(z_b)
+                            logits_parts.append(lg_b.float().cpu().numpy())
+                logits_plain = np.vstack(logits_parts)
+            finally:
+                if peft_model is not None:
+                    base_model = peft_model.unload()
+                    del peft_model
+                if model is not None:
+                    del model
+                torch.cuda.empty_cache()
+                gc.collect()
+
+            m_plain = compute_detailed_metrics(logits_plain, y_true)
+            probs_sk = apply_prior_and_sinkhorn(logits_plain)
+            m_sk = compute_detailed_metrics(np.log(np.clip(probs_sk, 1e-8, 1.0)), y_true)
+            delta_pp = (m_sk["bacc"] - m_plain["bacc"]) * 100.0
+
+            print(f"\n=== Checkpoint Comparison: {ckpt_str} ===")
+            print(
+                f"Plain BAcc={m_plain['bacc']*100:.2f}% (NLL={m_plain['nll']:.4f}, Gem4={m_plain['gem_within_bacc']*100:.2f}%, "
+                f"3.7v3.8={m_plain['sister_37_38_acc']*100:.2f}%) -> Plain+Sinkhorn BAcc={m_sk['bacc']*100:.2f}% "
+                f"({delta_pp:+.2f}pp, Gem4={m_sk['gem_within_bacc']*100:.2f}%, 3.7v3.8={m_sk['sister_37_38_acc']*100:.2f}%)"
+            )
+            print("-" * 110)
+            print(
+                f"{'Class':<24} | {'True':>4} | {'P-Pred':>6} {'P-Rec':>6} {'P-Prec':>6} {'P-Bias':>6} | "
+                f"{'S-Pred':>6} {'S-Rec':>6} {'S-Prec':>6} {'S-Bias':>6}"
+            )
+            print("-" * 110)
+
+            pc_rows = []
+            for r_p, r_s in zip(m_plain["per_class"], m_sk["per_class"]):
+                print(
+                    f"{r_p['model']:<24} | {r_p['true']:4d} | "
+                    f"{r_p['preds']:6d} {r_p['recall']*100:5.1f}% {r_p['precision']*100:5.1f}% {r_p['bias']:5.2f}x | "
+                    f"{r_s['preds']:6d} {r_s['recall']*100:5.1f}% {r_s['precision']*100:5.1f}% {r_s['bias']:5.2f}x"
+                )
+                pc_rows.append({
+                    "idx": int(r_p["idx"]),
+                    "model": str(r_p["model"]),
+                    "true": int(r_p["true"]),
+                    "plain_preds": int(r_p["preds"]),
+                    "plain_recall": float(r_p["recall"]),
+                    "plain_precision": float(r_p["precision"]),
+                    "plain_bias": float(r_p["bias"]),
+                    "sinkhorn_preds": int(r_s["preds"]),
+                    "sinkhorn_recall": float(r_s["recall"]),
+                    "sinkhorn_precision": float(r_s["precision"]),
+                    "sinkhorn_bias": float(r_s["bias"]),
+                })
+            print("=" * 110)
+
+            md_lines.append(
+                f"| `{ckpt.name}` (`{ckpt_str}`) | {m_plain['bacc']*100:.2f}% | {m_plain['nll']:.4f} | "
+                f"**{m_sk['bacc']*100:.2f}%** | {delta_pp:+.2f}% | {m_plain['gem_within_bacc']*100:.2f}% | "
+                f"{m_sk['gem_within_bacc']*100:.2f}% | {m_plain['sister_37_38_acc']*100:.2f}% | "
+                f"{m_sk['sister_37_38_acc']*100:.2f}% | {len(m_plain['zero_recall_classes'])} / {len(m_sk['zero_recall_classes'])} |"
+            )
+
+            comparisons.append({
+                "checkpoint_dir": ckpt_str,
+                "name": ckpt.name,
+                "plain_bacc": float(m_plain["bacc"]),
+                "plain_nll": float(m_plain["nll"]),
+                "plain_gem4_bacc": float(m_plain["gem_within_bacc"]),
+                "plain_37_38_acc": float(m_plain["sister_37_38_acc"]),
+                "plain_zero_recall": list(m_plain["zero_recall_classes"]),
+                "plain_sinkhorn_bacc": float(m_sk["bacc"]),
+                "plain_sinkhorn_nll": float(m_sk["nll"]),
+                "plain_sinkhorn_gem4_bacc": float(m_sk["gem_within_bacc"]),
+                "plain_sinkhorn_37_38_acc": float(m_sk["sister_37_38_acc"]),
+                "plain_sinkhorn_zero_recall": list(m_sk["zero_recall_classes"]),
+                "per_class": pc_rows,
+            })
+
+        for comp in comparisons:
+            md_lines.extend([
+                "",
+                f"## 2. Per-Class Recovery — `{comp['checkpoint_dir']}`",
+                "",
+                "| Class | True | Plain Pred | Plain Rec | Plain Prec | Plain Bias | Sink Pred | Sink Rec | Sink Prec | Sink Bias |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            for r in comp["per_class"]:
+                md_lines.append(
+                    f"| `{r['model']}` | {r['true']} | {r['plain_preds']} | {r['plain_recall']*100:.1f}% | "
+                    f"{r['plain_precision']*100:.1f}% | {r['plain_bias']:.2f}x | {r['sinkhorn_preds']} | "
+                    f"{r['sinkhorn_recall']*100:.1f}% | {r['sinkhorn_precision']*100:.1f}% | {r['sinkhorn_bias']:.2f}x |"
+                )
+
+        out_rep_dir = Path(report_dir) if report_dir else (Path(checkpoint_dirs[0]).parent / "reports")
+        out_rep_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "eval_path": eval_path,
+            "n_samples": len(texts),
+            "report_dir": str(out_rep_dir),
+            "checkpoints": comparisons,
+        }
+        (out_rep_dir / "stage1_checkpoint_comparison.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        (out_rep_dir / "stage1_checkpoint_comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        checkpoints_volume.commit()
+        print(f"[Compare Checkpoints] Saved report to {out_rep_dir / 'stage1_checkpoint_comparison.md'}")
+        return payload
 
     @app.function(
         gpu="A100-80GB:1",
@@ -1810,6 +2149,13 @@ if modal is not None:
         gpu: str | None = None,
         profile: str | None = None,
         override: str | list[str] | None = None,
+        checkpoint_dirs: list[str] | None = None,
+        checkpoint_dir: str = "/checkpoints/export_champion_qwen3_14b",
+        no_specialists: bool = False,
+        groups_cache: str | None = None,
+        dataset_id: str | None = None,
+        dataset_title: str | None = None,
+        dataset_notes: str | None = None,
     ) -> None:
         import numpy as np
         import pandas as pd
@@ -1824,22 +2170,79 @@ if modal is not None:
         elif cmd == "sync":
             print(f"[Modal Launcher] Deduplicated pool rows: {sync_cloud_datasets.remote():,}")
         elif cmd == "push-dataset":
-            heads_p = Path("checkpoints/export_champion_qwen3_14b/heads.safetensors")
-            res = push_kaggle_dataset_worker.remote(heads_bytes=heads_p.read_bytes() if heads_p.exists() else None)
+            if dataset_id and dataset_id != "anilmittal/ntl-inhouse-two-stage-lora24":
+                res = push_kaggle_dataset_worker.remote(
+                    checkpoint_dir=checkpoint_dir,
+                    dataset_id=dataset_id,
+                    dataset_title=dataset_title,
+                    version_notes=dataset_notes,
+                )
+            else:
+                heads_p = Path("checkpoints/export_champion_qwen3_14b/heads.safetensors")
+                res = push_kaggle_dataset_worker.remote(heads_bytes=heads_p.read_bytes() if heads_p.exists() else None)
             print(f"[Modal Launcher] Dataset push result:\n{res}")
+        elif cmd == "compare-checkpoints":
+            target_dirs = checkpoint_dirs or [
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+                "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_end",
+            ]
+            payload = compare_checkpoints_worker.remote(checkpoint_dirs=target_dirs)
+            for item in payload.get("checkpoints", []):
+                print(
+                    f"[Compare Checkpoints] {item['checkpoint_dir']}: Plain={item['plain_bacc']*100:.2f}% | "
+                    f"Plain+Sink={item['plain_sinkhorn_bacc']*100:.2f}% | "
+                    f"Gem4={item['plain_gem4_bacc']*100:.2f}%->{item['plain_sinkhorn_gem4_bacc']*100:.2f}% | "
+                    f"3.7v3.8={item['plain_37_38_acc']*100:.2f}%->{item['plain_sinkhorn_37_38_acc']*100:.2f}%"
+                )
+            try:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                local_cmp_dir = repo_root / "local_reports" / f"compare_checkpoints_{ts}"
+                local_cmp_dir.mkdir(parents=True, exist_ok=True)
+                remote_rep = str(payload.get("report_dir") or str(Path(target_dirs[0]).parent / "reports"))
+                remote_rel = remote_rep.replace("\\", "/").removeprefix("/checkpoints").strip("/")
+                for fname in ("stage1_checkpoint_comparison.md", "stage1_checkpoint_comparison.json"):
+                    rpath = f"{remote_rel}/{fname}" if remote_rel else fname
+                    (local_cmp_dir / fname).write_bytes(b"".join(checkpoints_volume.read_file(rpath)))
+                print(f"[Modal Launcher] Open comparison report at: {local_cmp_dir / 'stage1_checkpoint_comparison.md'}")
+            except Exception as e:
+                print(f"[Modal Sync Warning] Could not auto-download comparison report ({e}).")
         elif cmd == "eval":
             texts, labels, groups = None, None, None
+            extra_groups: dict[str, list[Any]] = {}
             if eval_data and Path(eval_data).exists():
                 df_eval = pd.read_parquet(eval_data) if str(eval_data).endswith(".parquet") else pd.read_csv(eval_data)
                 texts = df_eval["text"].tolist()
                 labels = [LAB2I[m] for m in df_eval["model"].tolist()]
                 groups = df_eval["prompt_canon"].tolist() if "prompt_canon" in df_eval.columns else (df_eval["prompt_id"].tolist() if "prompt_id" in df_eval.columns else None)
-            sync_specialists_worker.remote()
-            res = eval_cloud_worker.remote(checkpoint_dir="/checkpoints/export_champion_qwen3_14b", texts=texts, labels=labels, groups=groups)
-            print(f"[Modal Launcher] Plain={res.get('acc_plain', 0.0)*100:.2f}% | Centered={res.get('acc_centered', 0.0)*100:.2f}% | Sinkhorn={res.get('acc_sinkhorn', 0.0)*100:.2f}%")
+                if "prompt_id" in df_eval.columns:
+                    extra_groups["prompt_id"] = df_eval["prompt_id"].tolist()
+                if groups_cache and Path(groups_cache).exists():
+                    with np.load(groups_cache, allow_pickle=True) as gz:
+                        for g_key, alias in (("groups_085_u", "groups_085"), ("groups_072_u", "groups_072"), ("groups_060_u", "groups_060")):
+                            if g_key in gz and len(gz[g_key]) == len(texts):
+                                extra_groups[alias] = gz[g_key].tolist()
+            if not no_specialists:
+                sync_specialists_worker.remote()
+            eval_kwargs: dict[str, Any] = {
+                "checkpoint_dir": checkpoint_dir,
+                "texts": texts,
+                "labels": labels,
+                "groups": groups,
+                "eval_specialists": not no_specialists,
+            }
+            if extra_groups:
+                eval_kwargs["extra_groups"] = extra_groups
+            res = eval_cloud_worker.remote(**eval_kwargs)
+            print(
+                f"[Modal Launcher] Plain={res.get('acc_plain', 0.0)*100:.2f}% | "
+                f"Plain+Sink={res.get('acc_plain_sinkhorn', 0.0)*100:.2f}% | "
+                f"Centered={res.get('acc_centered', 0.0)*100:.2f}% | "
+                f"Sinkhorn={res.get('acc_sinkhorn', 0.0)*100:.2f}%"
+            )
             if save_preds:
                 out_p = Path(save_preds)
                 out_p.parent.mkdir(parents=True, exist_ok=True)
+                extra_save = {k: np.array(v) for k, v in (res.get("extra_centered") or {}).items()}
                 np.savez_compressed(
                     out_p,
                     labels=np.array(labels) if labels is not None else np.array([]),
@@ -1849,6 +2252,7 @@ if modal is not None:
                     logits_blend=np.array(res.get("logits_blend", [])),
                     probs_plain_sinkhorn=np.array(res.get("probs_plain_sinkhorn", [])),
                     probs_sinkhorn=np.array(res.get("probs_sinkhorn", [])),
+                    **extra_save,
                 )
         elif cmd == "reexport":
             res = reexport_heads_worker.remote(checkpoint_dir="/checkpoints/export_champion_qwen3_14b")
@@ -1993,7 +2397,7 @@ if __name__ == "__main__":
         "cmd",
         nargs="?",
         default="run",
-        choices=["run", "lr-sweep", "smoke", "test", "sync", "eval", "reexport", "push-dataset", "train-gemini-gate", "train-family-gate", "train-bge", "package-bge", "eval-bge"],
+        choices=["run", "lr-sweep", "smoke", "test", "sync", "eval", "compare-checkpoints", "reexport", "push-dataset", "train-gemini-gate", "train-family-gate", "train-bge", "package-bge", "eval-bge"],
     )
     parser.add_argument("--family", default="all", choices=["all", "glm", "gpt", "claude", "gemini"])
     parser.add_argument("--samples-per-class", type=int, default=0)
@@ -2004,6 +2408,21 @@ if __name__ == "__main__":
     parser.add_argument("--backbone", default="Qwen/Qwen2.5-0.5B")
     parser.add_argument("--eval-data", default="local_data/clean_benchmark_1800_rows.parquet")
     parser.add_argument("--save-preds", default="local_data/clean_benchmark_1800_predictions.npz")
+    parser.add_argument("--checkpoint-dir", default="/checkpoints/export_champion_qwen3_14b", help="Checkpoint path for eval")
+    parser.add_argument(
+        "--checkpoint-dirs",
+        nargs="+",
+        default=[
+            "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_best",
+            "/checkpoints/export_inhouse_qwen3_14b_v2_160k/stage1_end",
+        ],
+        help="Checkpoint paths for compare-checkpoints",
+    )
+    parser.add_argument("--no-specialists", action="store_true", help="Skip loading specialist gates during eval")
+    parser.add_argument("--groups-cache", default=None, help="Optional local_eval_cache.npz supplying multi-res clusters during eval")
+    parser.add_argument("--dataset-id", default=None, help="Target Kaggle dataset slug for push-dataset")
+    parser.add_argument("--dataset-title", default=None, help="Target Kaggle dataset title for push-dataset")
+    parser.add_argument("--dataset-notes", default=None, help="Version notes for push-dataset")
     parser.add_argument("--spawn", action="store_true")
     parser.add_argument(
         "--sync-reports-only",
@@ -2052,4 +2471,11 @@ if __name__ == "__main__":
             gpu=args.gpu,
             profile=args.profile,
             override=args.override,
+            checkpoint_dirs=args.checkpoint_dirs,
+            checkpoint_dir=args.checkpoint_dir,
+            no_specialists=args.no_specialists,
+            groups_cache=args.groups_cache,
+            dataset_id=args.dataset_id,
+            dataset_title=args.dataset_title,
+            dataset_notes=args.dataset_notes,
         )
