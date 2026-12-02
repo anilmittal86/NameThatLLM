@@ -20,7 +20,9 @@ from namethatllm.postprocess import (
     apply_typobayes_postprocess,
     apply_unified_handwriting_shield,
     blend_main_and_complementary,
+    damped_sinkhorn,
     generate_submission,
+    run_full_inference_pipeline,
     sinkhorn_balancing,
 )
 
@@ -274,6 +276,60 @@ class TestPostprocess(unittest.TestCase):
 
             # 4. Sibling swap resolution: row 0 favored index 1 in specialist logits
             self.assertGreater(P_refined[0, fam_cols[1]], P_refined[0, fam_cols[0]])
+
+    def test_damped_cluster_repulsion_converges_and_preserves_singletons(self):
+        N = 5
+        logits = np.full((N, 18), -3.0, dtype=np.float64)
+        # Cluster 1 (rows 0, 1): both initially peak on class 0, with runner-up class 1 vs class 2
+        logits[0, 0], logits[0, 1] = 4.2, 3.6
+        logits[1, 0], logits[1, 2] = 3.8, 3.65
+        # Singletons (rows 2, 3, 4)
+        logits[2, 5] = 4.0
+        logits[3, 9] = 4.0
+        logits[4, 14] = 4.0
+        P0 = softmax(logits, axis=1)
+        groups = np.array([1, 1, 2, 3, 4], dtype=int)
+
+        P6 = apply_cluster_uniqueness_repulsion(
+            P0, groups, strength=0.45, iters=6, damping=0.5, min_cluster_size=2, max_cluster_size=18
+        )
+        P18 = apply_cluster_uniqueness_repulsion(
+            P0, groups, strength=0.45, iters=18, damping=0.5, min_cluster_size=2, max_cluster_size=18
+        )
+        P19 = apply_cluster_uniqueness_repulsion(
+            P0, groups, strength=0.45, iters=19, damping=0.5, min_cluster_size=2, max_cluster_size=18
+        )
+
+        # Singletons remain bit-exact untouched
+        self.assertTrue(np.array_equal(P6[2:], P0[2:]))
+        self.assertTrue(np.array_equal(P18[2:], P0[2:]))
+        # Damped fixed point converges smoothly without 2-cycle oscillation
+        self.assertLess(float(np.max(np.abs(P19 - P18))), 1e-2)
+        # Competing passages resolve to distinct classes
+        self.assertNotEqual(int(P6[0].argmax()), int(P6[1].argmax()))
+        self.assertEqual(int(P6[0].argmax()), 0)
+        self.assertEqual(int(P6[1].argmax()), 2)
+
+        # Stage 2.5 execution inside run_full_inference_pipeline before Sinkhorn
+        post_cfg = {
+            "claude_specialist_weight": 0.0,
+            "curly_quote_multiplier": 1.0,
+            "enable_typobayes": False,
+            "sinkhorn_mode": "damped",
+            "sinkhorn_alpha": 0.50,
+            "sinkhorn_iterations": 20,
+            "cluster_repulsion_strength": 0.45,
+            "cluster_repulsion_iters": 6,
+            "cluster_repulsion_damping": 0.5,
+            "cluster_repulsion_min_size": 2,
+            "max_cluster_size": 18,
+        }
+        texts = ["sample text"] * N
+        P_pipe_with_groups = run_full_inference_pipeline(P0, texts, post_cfg, groups=groups)
+        P_pipe_no_groups = run_full_inference_pipeline(P0, texts, post_cfg, groups=None)
+        P_expected = damped_sinkhorn(P6, alpha=0.50, iters=20)
+        self.assertFalse(np.allclose(P_pipe_with_groups, P_pipe_no_groups))
+        self.assertTrue(np.allclose(P_pipe_with_groups, P_expected, atol=1e-6))
 
 
 if __name__ == "__main__":

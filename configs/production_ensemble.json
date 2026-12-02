@@ -1,7 +1,7 @@
 {
-  "version": "3.0.0",
+  "version": "3.1.0",
   "name": "production_ensemble",
-  "description": "5-Paradigm L2-Regularized Simplex Log-Linear Ensemble (Qwen3-14B-v2 s1best_s2frozen + Qwen3-8B v5 + BGE-M3 v2 + LinearSVC 4-View + DeBERTa-v3-Large) with Shared-Group centered_head (twin_ratio=0.15) and Final Damped Sinkhorn (alpha=0.50)",
+  "description": "v93: 5-Paradigm L2-Regularized Simplex Ensemble (Qwen3-14B-v2 + Qwen3-8B v5 + BGE-M3 v2 + LinearSVC 4-View + DeBERTa-v3-Large) with bigram max_df=0.15 topic clustering (thresholds 0.90/0.85/0.78), singleton temp fix, damped cavity repulsion (strength=0.35 @ 0.85), and Final Damped Sinkhorn (alpha=0.50)",
   "run_benchmark": false,
   "run_submission": true,
   "lock_prior_weights": true,
@@ -77,7 +77,12 @@
     "sinkhorn_alpha": 0.5,
     "sinkhorn_iterations": 100,
     "enable_typobayes": false,
-    "max_cluster_size": 14
+    "max_cluster_size": 18,
+    "cluster_repulsion_strength": 0.35,
+    "cluster_repulsion_iters": 6,
+    "cluster_repulsion_damping": 0.5,
+    "cluster_repulsion_threshold": 0.85,
+    "cluster_repulsion_min_size": 3
   },
   "model_names": [
     "Qwen3-14B-v2",
@@ -124,5 +129,26 @@
   },
   "twin_ratios": {
     "qwen3_14b_inhouse_v2": 0.15
+  },
+  "clustering": {
+    "neural_distance_weight": 0.0,
+    "topic_max_df": 0.15,
+    "topic_min_df": 2,
+    "topic_ngram_range": [
+      1,
+      2
+    ],
+    "min_centered_cluster_size": 4,
+    "max_cluster_size": 18,
+    "centered_thresholds": [
+      0.9,
+      0.85,
+      0.78
+    ],
+    "centered_weights": [
+      0.5,
+      0.3,
+      0.2
+    ]
   }
 }

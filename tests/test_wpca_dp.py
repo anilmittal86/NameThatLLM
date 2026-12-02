@@ -15,12 +15,15 @@ from namethatllm.wpca_gaussian import (
     transform_lowram,
     ExactAuthorPosterior,
     split_oversized_clusters_dist,
+    compute_topic_distance_matrix,
     scores_exact_dp,
     train_and_save_wpca,
     load_wpca_params,
+    load_wpca_npz,
     save_wpca_bundle,
     load_wpca_bundle,
 )
+from namethatllm.lexical_engine import compute_topic_distance_matrix as lex_compute_topic_distance_matrix
 from namethatllm.config import K
 
 class TestWPCAGaussian(unittest.TestCase):
@@ -74,6 +77,34 @@ class TestWPCAGaussian(unittest.TestCase):
         self.assertLessEqual(max_size, 14)
         self.assertGreater(len(np.unique(new_groups)), 2)
         self.assertEqual(len(new_groups), N)
+
+    def test_split_oversized_clusters_preserves_18_and_splits_recursively(self):
+        # 1. Size-18 cluster remains intact when max_cluster_size=18
+        D18 = np.full((18, 18), 0.1, dtype=np.float32)
+        np.fill_diagonal(D18, 0.0)
+        g18 = split_oversized_clusters_dist(D18, np.ones(18, dtype=int), max_cluster_size=18)
+        self.assertEqual(len(np.unique(g18)), 1)
+
+        # 2. Size-30 interleaved cluster with 2 true distance blocks splits by distance, not index order
+        N = 30
+        D30 = np.full((N, N), 0.9, dtype=np.float32)
+        even_rows = np.arange(0, N, 2)
+        odd_rows = np.arange(1, N, 2)
+        D30[np.ix_(even_rows, even_rows)] = 0.05
+        D30[np.ix_(odd_rows, odd_rows)] = 0.05
+        np.fill_diagonal(D30, 0.0)
+
+        g30 = split_oversized_clusters_dist(D30, np.ones(N, dtype=int), max_cluster_size=18)
+        counts = np.bincount(g30)[1:]
+        self.assertTrue((counts <= 18).all())
+        self.assertEqual(len(np.unique(g30[even_rows])), 1)
+        self.assertEqual(len(np.unique(g30[odd_rows])), 1)
+        self.assertNotEqual(g30[even_rows[0]], g30[odd_rows[0]])
+
+        # 3. Identical zero-distance 30-row fallback still respects max_cluster_size=18
+        D_zero = np.zeros((N, N), dtype=np.float32)
+        g_zero = split_oversized_clusters_dist(D_zero, np.ones(N, dtype=int), max_cluster_size=18)
+        self.assertLessEqual(int(np.bincount(g_zero).max()), 18)
 
     def test_exact_author_posterior_dp(self):
         np.random.seed(42)
@@ -165,6 +196,112 @@ class TestWPCAGaussian(unittest.TestCase):
                 self.assertTrue(np.allclose(loaded_bundle[mk]["W"], bundle_to_save[mk]["W"], atol=1e-5))
             self.assertAlmostEqual(loaded_bundle["qwen3_14b"]["T1"], 2.40, places=5)
             self.assertAlmostEqual(loaded_bundle["qwen3_14b"]["Tg"], 2.35, places=5)
+
+    def test_topic_distance_matrix_small_n_and_filtering(self):
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.metrics import adjusted_rand_score
+
+        self.assertEqual(compute_topic_distance_matrix([]).shape, (0, 0))
+        d1 = compute_topic_distance_matrix(["single passage sample"])
+        self.assertEqual(d1.shape, (1, 1))
+        self.assertEqual(float(d1[0, 0]), 0.0)
+
+        for sample in (
+            ["quantum entanglement photon cavity", "classical orchestra cello sonata", "glacial moraine bedrock"],
+            ["the and is", "of to in", "for with that"],
+        ):
+            d3 = compute_topic_distance_matrix(sample)
+            self.assertEqual(d3.shape, (3, 3))
+            self.assertTrue(np.allclose(d3, d3.T, atol=1e-6))
+            self.assertTrue(np.allclose(np.diag(d3), 0.0))
+            self.assertTrue((d3 >= 0.0).all() and (d3 <= 1.0).all())
+            self.assertTrue(np.array_equal(d3, lex_compute_topic_distance_matrix(sample)))
+
+        # 25 topics x 4 passages = 100 docs, mixed across 5 stylistic templates (20% DF each)
+        author_styles = [" ".join(f"styletok{a}_{w}" for w in range(20)) for a in range(5)]
+        texts, y_topic = [], []
+        for t_idx in range(25):
+            topic_words = f"raretopic{t_idx}a raretopic{t_idx}b"
+            for v_idx in range(4):
+                a_idx = (t_idx + v_idx) % 5
+                texts.append(f"{author_styles[a_idx]} {topic_words} uniqtok_{t_idx}_{v_idx}")
+                y_topic.append(t_idx)
+
+        D_new = compute_topic_distance_matrix(texts, max_df=0.08, min_df=2, ngram_range=(1, 2))
+        self.assertEqual(D_new.shape, (100, 100))
+        self.assertTrue(np.allclose(D_new, D_new.T, atol=1e-6))
+        self.assertTrue(np.allclose(np.diag(D_new), 0.0))
+        self.assertTrue((D_new >= 0.0).all() and (D_new <= 1.0).all())
+        self.assertTrue(np.allclose(D_new, lex_compute_topic_distance_matrix(texts, max_df=0.08, min_df=2, ngram_range=(1, 2)), atol=1e-6))
+
+        X_leg = TfidfVectorizer(stop_words="english", sublinear_tf=True, ngram_range=(1, 1), min_df=1, max_df=1.0).fit_transform(texts)
+        D_leg = np.clip(1.0 - (X_leg @ X_leg.T).toarray(), 0.0, 1.0).astype(np.float32)
+        np.fill_diagonal(D_leg, 0.0)
+
+        g_new = fcluster(linkage(squareform(D_new, checks=False), method="average"), t=0.72, criterion="distance")
+        g_leg = fcluster(linkage(squareform(D_leg, checks=False), method="average"), t=0.72, criterion="distance")
+
+        def _non_singleton_purity(g, y_true):
+            _, inv, cnts = np.unique(g, return_inverse=True, return_counts=True)
+            yt = np.asarray(y_true)
+            corr, tot = 0, 0
+            for ci, csz in enumerate(cnts):
+                if csz >= 2:
+                    corr += int(np.bincount(yt[inv == ci]).max())
+                    tot += int(csz)
+            return corr / max(1, tot)
+
+        self.assertGreater(_non_singleton_purity(g_new, y_topic), _non_singleton_purity(g_leg, y_topic))
+        self.assertGreater(adjusted_rand_score(y_topic, g_new), adjusted_rand_score(y_topic, g_leg))
+
+    def test_load_wpca_npz_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+
+        rng = np.random.RandomState(42)
+        N, D = 72, 48
+        Z = rng.randn(N, D).astype(np.float32)
+        y = np.tile(np.arange(K), 4)
+        prompts = np.repeat(np.arange(4), K)
+        prm_fit = fit_shared_gaussian_lowram(Z, y, prompts, d_target=24, se_floor=0.12)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npz_path = Path(tmpdir) / "wPCA_bank.npz"
+            np.savez_compressed(
+                str(npz_path),
+                mx=prm_fit["mx"].astype(np.float32),
+                sx=prm_fit["sx"].astype(np.float32),
+                mu=prm_fit["mx"].astype(np.float32),
+                sd=prm_fit["sx"].astype(np.float32),
+                W=prm_fit["W"].astype(np.float32),
+                m=prm_fit["m"].astype(np.float32),
+                lam=prm_fit["lam"].astype(np.float32),
+                V_top64=prm_fit["V_top64"].astype(np.float32),
+                layers=np.array([2, 4, 6, 8], dtype=np.int32),
+            )
+
+            loaded = load_wpca_npz(npz_path)
+            self.assertEqual(loaded["mx"].dtype, np.float32)
+            self.assertEqual(loaded["W"].dtype, np.float32)
+            self.assertEqual(loaded["V_top64"].dtype, np.float32)
+            self.assertEqual(loaded["m"].dtype, np.float64)
+            self.assertEqual(loaded["lam"].dtype, np.float64)
+            self.assertAlmostEqual(loaded["T1"], 2.40, places=5)
+            self.assertAlmostEqual(loaded["Tg"], 2.35, places=5)
+            self.assertAlmostEqual(loaded["ae"], 0.10, places=5)
+
+            U = transform_lowram(Z[:18], loaded)
+            groups = np.repeat(np.arange(1, 5), [5, 5, 5, 3])
+            D_mat = np.full((18, 18), 0.2, dtype=np.float32)
+            np.fill_diagonal(D_mat, 0.0)
+            lp_dp = scores_exact_dp(U, groups, loaded, D_mat)
+            self.assertEqual(lp_dp.shape, (18, K))
+            self.assertTrue(np.all(np.isfinite(lp_dp)))
+
+            bad_path = Path(tmpdir) / "bad_wpca.npz"
+            np.savez(str(bad_path), mx=prm_fit["mx"])
+            with self.assertRaises(ValueError):
+                load_wpca_npz(bad_path)
 
 if __name__ == "__main__":
     unittest.main()

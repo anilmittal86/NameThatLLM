@@ -405,6 +405,53 @@ def load_lexical_bundle(path: Path | str) -> Dict[str, Any]:
     print(f"[Lexical] Loaded lexical bundle from {path} in {time.time() - t0:.2f}s")
     return bundle
 
+
+def compute_topic_distance_matrix(
+    texts: List[str],
+    max_df: float = 0.15,
+    min_df: int = 2,
+    ngram_range: Tuple[int, int] = (1, 1),
+    max_features: int = 100000,
+) -> np.ndarray:
+    """Computes symmetric content-word TF-IDF cosine distance matrix in [0, 1] with zero diagonal."""
+    n = len(texts)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float32)
+    if n == 1:
+        return np.zeros((1, 1), dtype=np.float32)
+    clean_texts = [str(t or "") for t in texts]
+    eff_min_df = 1 if n < 60 else int(min_df)
+    eff_max_df = 1.0 if n < 60 else float(max_df)
+    try:
+        vec = TfidfVectorizer(
+            stop_words="english",
+            sublinear_tf=True,
+            ngram_range=tuple(ngram_range),
+            min_df=eff_min_df,
+            max_df=eff_max_df,
+            max_features=int(max_features),
+            dtype=np.float32,
+        )
+        X = vec.fit_transform(clean_texts)
+    except ValueError:
+        try:
+            vec = TfidfVectorizer(
+                sublinear_tf=True,
+                min_df=1,
+                max_df=1.0,
+                max_features=int(max_features),
+                dtype=np.float32,
+            )
+            X = vec.fit_transform(clean_texts)
+        except ValueError:
+            D = np.ones((n, n), dtype=np.float32)
+            np.fill_diagonal(D, 0.0)
+            return D
+    D = np.clip(1.0 - (X @ X.T).toarray(), 0.0, 1.0).astype(np.float32)
+    np.fill_diagonal(D, 0.0)
+    return D
+
+
 def predict_lexical_engine(
     bundle: Dict[str, Any],
     test_texts: List[str],
@@ -419,29 +466,23 @@ def predict_lexical_engine(
     t0 = time.time()
     unseen_texts = unseen_texts or []
 
-    # 1. Compute stopword TF-IDF distance matrix and topic clusters (t=0.85) on test
+    # 1. Compute content-word TF-IDF distance matrix and topic clusters (t=0.85) on test
+    D = compute_topic_distance_matrix(test_texts)
     if len(test_texts) >= 2:
-        Xt_tfidf = TfidfVectorizer(stop_words='english', sublinear_tf=True, max_features=100000, dtype=np.float32).fit_transform(test_texts)
-        D = np.clip(1.0 - (Xt_tfidf @ Xt_tfidf.T).toarray(), 0.0, None)
-        np.fill_diagonal(D, 0.0)
         cond_d = squareform(D, checks=False)
         groups_085 = fcluster(linkage(cond_d, method='average'), 0.85, criterion='distance')
     else:
-        D = np.zeros((len(test_texts), len(test_texts)), dtype=np.float32)
         groups_085 = np.ones(len(test_texts), dtype=int)
 
     sz_085 = np.bincount(groups_085)[groups_085] if len(groups_085) > 0 else np.array([], dtype=int)
     twin_rows_085 = (sz_085 >= 2) & (sz_085 <= 18) if len(sz_085) > 0 else np.zeros(0, dtype=bool)
 
-    # Stopword TF-IDF and clusters on unseen holdout benchmark
+    # Content-word TF-IDF and clusters on unseen holdout benchmark
+    D_u = compute_topic_distance_matrix(unseen_texts)
     if len(unseen_texts) >= 2:
-        Xu_tfidf = TfidfVectorizer(stop_words='english', sublinear_tf=True, max_features=100000, dtype=np.float32).fit_transform(unseen_texts)
-        D_u = np.clip(1.0 - (Xu_tfidf @ Xu_tfidf.T).toarray(), 0.0, None)
-        np.fill_diagonal(D_u, 0.0)
         cond_du = squareform(D_u, checks=False)
         groups_085_u = fcluster(linkage(cond_du, method='average'), 0.85, criterion='distance')
     else:
-        D_u = np.zeros((len(unseen_texts), len(unseen_texts)), dtype=np.float32)
         groups_085_u = np.ones(len(unseen_texts), dtype=int)
     sz_085_u = np.bincount(groups_085_u)[groups_085_u] if len(groups_085_u) > 0 else np.array([], dtype=int)
     twin_rows_085_u = (sz_085_u >= 2) & (sz_085_u <= 18) if len(sz_085_u) > 0 else np.zeros(0, dtype=bool)

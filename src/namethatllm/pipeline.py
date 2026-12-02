@@ -25,7 +25,6 @@ from scipy import sparse
 from scipy.spatial.distance import squareform
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.metrics import balanced_accuracy_score
-from sklearn.feature_extraction.text import TfidfVectorizer
 
 from .config import (
     LABELS, K, LAB2I, FAMILIES, PRIOR_SCALES,
@@ -48,7 +47,9 @@ from .wpca_gaussian import (
     fit_shared_gaussian_lowram,
     transform_lowram,
     split_oversized_clusters_dist,
+    compute_topic_distance_matrix,
     scores_exact_dp,
+    load_wpca_npz,
     load_wpca_bundle,
     save_wpca_bundle
 )
@@ -79,8 +80,11 @@ def _auto_align_labels_on_unseen(
     y_unseen: np.ndarray,
     w_p: float,
     w_c: float,
-    blend_weights: Tuple[float, float, float],
+    blend_weights: Tuple[float, ...],
     compute_centered_fn: Any,
+    min_cluster_size: int = 2,
+    thresholds: Tuple[float, ...] = (0.85, 0.72, 0.60),
+    max_cluster_size: int = 18,
 ) -> Tuple[list, np.ndarray, float]:
     """Selects canonical vs alphabetical label order maximizing solo BAcc on unseen holdout."""
     if W_p is None or len(Z_unseen) == 0 or len(y_unseen) == 0:
@@ -98,7 +102,17 @@ def _auto_align_labels_on_unseen(
         try:
             trial_lp_p = log_softmax(align_cols(Z_unseen @ W_p.T + b_p, cand_o))
             if W_c is not None and tracker_unseen is not None and w_c > 0.0:
-                trial_lp_c = compute_centered_fn(Z_unseen, tracker_unseen.groups, W_c, b_c, cand_o, weights=blend_weights)
+                trial_lp_c = compute_centered_fn(
+                    Z_unseen,
+                    tracker_unseen.groups,
+                    W_c,
+                    b_c,
+                    cand_o,
+                    weights=blend_weights,
+                    thresholds=thresholds,
+                    min_cluster_size=min_cluster_size,
+                    max_cluster_size=max_cluster_size,
+                )
                 trial_lp = _combine_plain_and_twin_lp(trial_lp_p, trial_lp_c, w_p, w_c)
             else:
                 trial_lp = trial_lp_p
@@ -294,8 +308,7 @@ def _combine_plain_and_twin_lp(
     Combines plain and prompt-centered twin log-probabilities proportionally:
     On rows where lp_twin is active (non-zero), blends with weights (w_plain, w_twin)
     and normalizes via log_softmax. On singleton rows where lp_twin is zero,
-    scales by w_plain / (w_plain + w_twin) so downstream multiplication by (w_plain + w_twin)
-    yields the exact w_plain * lp_plain contribution.
+    preserves log_softmax(lp_plain) with zero temperature distortion.
     """
     lp_p = log_softmax(lp_plain, axis=1)
     if lp_twin is None or w_twin <= 0.0 or len(lp_twin) != len(lp_plain):
@@ -305,12 +318,12 @@ def _combine_plain_and_twin_lp(
         return lp_p
     has_twin = np.ptp(lp_twin, axis=1) > 1e-6
     out = np.empty_like(lp_p, dtype=np.float64)
-    # Singletons: scale so w_tot * out == w_plain * lp_p
-    out[~has_twin] = (float(w_plain) / w_tot) * lp_p[~has_twin]
-    # Multi-sample clusters: exact weighted log-probability sum
+    # Singletons: preserve calibrated plain log-probs cleanly
+    out[~has_twin] = lp_p[~has_twin]
+    # Multi-sample clusters: normalized log-linear combination
     if has_twin.any():
         lp_t = log_softmax(lp_twin[has_twin], axis=1)
-        out[has_twin] = (float(w_plain) * lp_p[has_twin] + float(w_twin) * lp_t) / w_tot
+        out[has_twin] = log_softmax((float(w_plain) * lp_p[has_twin] + float(w_twin) * lp_t) / w_tot, axis=1)
     return out.astype(np.float32)
 
 
@@ -366,6 +379,122 @@ def load_v2_multires_log_probs(
                 lp_twin[act] = log_softmax(lc[act], axis=1)
     tr = float(twin_ratio)
     return _combine_plain_and_twin_lp(lp_plain, lp_twin, max(0.0, 1.0 - tr), tr).astype(np.float64)
+
+
+def compute_multires_clusters(
+    D_mat: np.ndarray,
+    thresholds: Tuple[float, ...] = (0.85, 0.72, 0.65, 0.60),
+    max_cluster_sz: int = 18,
+) -> Dict[float, np.ndarray]:
+    """Builds multi-resolution hierarchical topic clusters with oversized-cluster splitting."""
+    n_samples = D_mat.shape[0] if (D_mat is not None and D_mat.ndim == 2) else 0
+    if n_samples < 2:
+        return {t: np.ones(max(n_samples, 1), dtype=int) for t in thresholds}
+    cond_d = squareform(D_mat, checks=False)
+    Z_link = linkage(cond_d, method="average")
+    return {
+        t: split_oversized_clusters_dist(D_mat, fcluster(Z_link, t=t, criterion="distance"), max_cluster_size=max_cluster_sz)
+        for t in thresholds
+    }
+
+
+class HybridDistanceTracker:
+    """Symmetric multi-resolution distance and topic cluster tracker for test and unseen benchmark."""
+
+    def __init__(
+        self,
+        D_init: Optional[np.ndarray],
+        texts: Optional[List[str]] = None,
+        max_cluster_sz: int = 18,
+        neural_weight: float = 0.0,
+        thresholds: Tuple[float, ...] = (0.85, 0.72, 0.65, 0.60),
+        topic_max_df: float = 0.15,
+        topic_min_df: int = 2,
+        topic_ngram_range: Tuple[int, int] = (1, 1),
+    ):
+        self.max_cluster_size = int(max_cluster_sz)
+        self.neural_weight = float(np.clip(neural_weight, 0.0, 1.0))
+        self.thresholds = tuple(float(x) for x in thresholds)
+        if texts is not None and len(texts) >= 2:
+            self.D_tfidf = compute_topic_distance_matrix(
+                texts,
+                max_df=float(topic_max_df),
+                min_df=int(topic_min_df),
+                ngram_range=tuple(int(x) for x in topic_ngram_range),
+            )
+        elif texts is not None and len(texts) == 1:
+            self.D_tfidf = np.zeros((1, 1), dtype=np.float32)
+        elif D_init is not None and D_init.ndim == 2 and D_init.shape[0] >= 2:
+            self.D_tfidf = D_init.astype(np.float32, copy=True)
+        elif D_init is not None and D_init.ndim == 2 and D_init.shape[0] == 1:
+            self.D_tfidf = np.zeros((1, 1), dtype=np.float32)
+        else:
+            self.D_tfidf = np.zeros((0, 0), dtype=np.float32)
+
+        self.N = self.D_tfidf.shape[0]
+        self.D_neural_sum = np.zeros((self.N, self.N), dtype=np.float64) if self.N > 0 else np.zeros((0, 0), dtype=np.float64)
+        self.D_neural_weight_total = 0.0
+        self.D_hybrid = self.D_tfidf.copy()
+        self.groups = compute_multires_clusters(
+            self.D_hybrid, thresholds=self.thresholds, max_cluster_sz=self.max_cluster_size
+        )
+
+    def update(self, Z_mat: np.ndarray, ckpt_scale: float) -> None:
+        if self.neural_weight <= 0.0:
+            return
+        if self.N < 2 or Z_mat is None or len(Z_mat) != self.N:
+            return
+        Z_c = Z_mat - Z_mat.mean(axis=0, keepdims=True)
+        Z_norm = Z_c / np.linalg.norm(Z_c, axis=1, keepdims=True).clip(min=1e-6)
+        D_cos = np.clip(1.0 - (Z_norm @ Z_norm.T), 0.0, None)
+        np.fill_diagonal(D_cos, 0.0)
+        w_d = float(ckpt_scale)
+        self.D_neural_sum += w_d * D_cos
+        self.D_neural_weight_total += w_d
+        D_neural_avg = self.D_neural_sum / max(1e-6, self.D_neural_weight_total)
+        self.D_hybrid = (1.0 - self.neural_weight) * self.D_tfidf + self.neural_weight * D_neural_avg
+        self.groups = compute_multires_clusters(
+            self.D_hybrid, thresholds=self.thresholds, max_cluster_sz=self.max_cluster_size
+        )
+
+
+def compute_multires_centered_blend(
+    Z: np.ndarray,
+    groups_map: Dict[float, np.ndarray],
+    W_c: Optional[np.ndarray],
+    b_c: Optional[np.ndarray],
+    labels: list,
+    weights: Tuple[float, ...] = (0.50, 0.30, 0.20),
+    thresholds: Tuple[float, ...] = (0.85, 0.72, 0.60),
+    min_cluster_size: int = 2,
+    max_cluster_size: int = 18,
+) -> np.ndarray:
+    """Blend active multi-resolution centered head predictions normalized by active weight per row."""
+    if W_c is None or b_c is None or len(Z) == 0:
+        return np.zeros((len(Z), K), dtype=np.float32)
+    P_mr = np.zeros((len(Z), K), dtype=np.float64)
+    w_sum = np.zeros(len(Z), dtype=np.float64)
+    for w, thr in zip(weights, thresholds):
+        if w <= 0.0:
+            continue
+        lp_t, act_t = compute_centered_logits(
+            Z,
+            groups_map.get(thr, np.ones(len(Z), dtype=int)),
+            W_c,
+            b_c,
+            labels,
+            min_cluster_size=min_cluster_size,
+            max_cluster_size=max_cluster_size,
+        )
+        if act_t.any():
+            P_mr[act_t] += float(w) * softmax(lp_t[act_t], axis=1)
+            w_sum[act_t] += float(w)
+    out = np.zeros((len(Z), K), dtype=np.float32)
+    act_any = w_sum > 0.0
+    if act_any.any():
+        out[act_any] = np.log(np.clip(P_mr[act_any] / w_sum[act_any][:, None], 1e-9, 1.0)).astype(np.float32)
+    return out
+
 
 def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.DataFrame, Path]:
     """
@@ -614,7 +743,18 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
     w85 = float(twin_res.get("t85", 0.50))
     w72 = float(twin_res.get("t72", 0.30))
     w60 = float(twin_res.get("t60", 0.20))
-    max_cl = post_cfg.get("max_cluster_size", 14)
+
+    cluster_cfg = cfg.get("clustering", {})
+    neural_dist_w = float(cluster_cfg.get("neural_distance_weight", 0.0))
+    topic_max_df = float(cluster_cfg.get("topic_max_df", 0.15))
+    topic_min_df = int(cluster_cfg.get("topic_min_df", 2))
+    topic_ngrams = tuple(int(x) for x in cluster_cfg.get("topic_ngram_range", [1, 1]))
+    min_centered_sz = int(cluster_cfg.get("min_centered_cluster_size", 4))
+    max_cl = int(cluster_cfg.get("max_cluster_size", post_cfg.get("max_cluster_size", 18)))
+    centered_thrs = tuple(float(x) for x in cluster_cfg.get("centered_thresholds", [0.85, 0.72, 0.60]))
+    centered_wts = tuple(float(x) for x in cluster_cfg.get("centered_weights", [w85, w72, w60]))
+    rep_thr = float(post_cfg.get("cluster_repulsion_threshold", 0.78))
+    all_thrs = tuple(sorted(set(centered_thrs + (0.85, 0.72, 0.65, 0.60, rep_thr)), reverse=True))
 
     svc_weight = get_model_weight("svc_4view", default=0.30)
     lex_comp_weight = get_model_weight("lexical_5v", default=0.10)
@@ -640,105 +780,32 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
     claude_classes = None
     features_unseen_dict: Dict[str, np.ndarray] = {}
 
-    def compute_multires_clusters(
-        D_mat: np.ndarray,
-        thresholds: Tuple[float, ...] = (0.85, 0.72, 0.65, 0.60),
-        max_cluster_sz: int = 14
-    ) -> Dict[float, np.ndarray]:
-        n_samples = D_mat.shape[0] if (D_mat is not None and D_mat.ndim == 2) else 0
-        if n_samples < 2:
-            return {t: np.ones(max(n_samples, 1), dtype=int) for t in thresholds}
-        cond_d = squareform(D_mat, checks=False)
-        Z_link = linkage(cond_d, method="average")
-        return {
-            t: split_oversized_clusters_dist(D_mat, fcluster(Z_link, t=t, criterion="distance"), max_cluster_size=max_cluster_sz)
-            for t in thresholds
-        }
-
-    class HybridDistanceTracker:
-        """Symmetric multi-resolution distance and topic cluster tracker for test and unseen benchmark."""
-        def __init__(self, D_init: Optional[np.ndarray], texts: Optional[List[str]] = None, max_cluster_sz: int = 14):
-            self.max_cluster_size = max_cluster_sz
-            if D_init is not None and D_init.ndim == 2 and D_init.shape[0] >= 2:
-                self.D_tfidf = D_init.copy()
-            elif texts is not None and len(texts) >= 2:
-                Xt = TfidfVectorizer(stop_words='english', sublinear_tf=True, max_features=100000, dtype=np.float32).fit_transform(texts)
-                d = np.clip(1.0 - (Xt @ Xt.T).toarray(), 0.0, None)
-                np.fill_diagonal(d, 0.0)
-                self.D_tfidf = d
-            elif texts is not None and len(texts) == 1:
-                self.D_tfidf = np.zeros((1, 1), dtype=np.float32)
-            else:
-                self.D_tfidf = np.zeros((0, 0), dtype=np.float32)
-
-            self.N = self.D_tfidf.shape[0]
-            self.D_neural_sum = np.zeros((self.N, self.N), dtype=np.float64) if self.N > 0 else np.zeros((0, 0), dtype=np.float64)
-            self.D_neural_weight_total = 0.0
-            self.D_hybrid = self.D_tfidf.copy()
-            self.groups = compute_multires_clusters(self.D_hybrid, max_cluster_sz=max_cluster_sz)
-
-        def update(self, Z_mat: np.ndarray, ckpt_scale: float) -> None:
-            if self.N < 2 or Z_mat is None or len(Z_mat) != self.N:
-                return
-            Z_c = Z_mat - Z_mat.mean(axis=0, keepdims=True)
-            Z_norm = Z_c / np.linalg.norm(Z_c, axis=1, keepdims=True).clip(min=1e-6)
-            D_cos = np.clip(1.0 - (Z_norm @ Z_norm.T), 0.0, None)
-            np.fill_diagonal(D_cos, 0.0)
-            w_d = float(ckpt_scale)
-            self.D_neural_sum += w_d * D_cos
-            self.D_neural_weight_total += w_d
-            D_neural_avg = self.D_neural_sum / max(1e-6, self.D_neural_weight_total)
-            self.D_hybrid = 0.55 * self.D_tfidf + 0.45 * D_neural_avg
-            self.groups = compute_multires_clusters(self.D_hybrid, max_cluster_sz=self.max_cluster_size)
-
-    def compute_multires_centered_blend(
-        Z: np.ndarray,
-        groups_map: Dict[float, np.ndarray],
-        W_c: Optional[np.ndarray],
-        b_c: Optional[np.ndarray],
-        labels: list,
-        weights: Tuple[float, float, float] = (0.50, 0.30, 0.20),
-    ) -> np.ndarray:
-        if W_c is None or b_c is None or len(Z) == 0:
-            return np.zeros((len(Z), K), dtype=np.float32)
-        w85, w72, w60 = weights
-        lp85, _ = compute_centered_logits(Z, groups_map.get(0.85, np.ones(len(Z), dtype=int)), W_c, b_c, labels)
-        lp72, _ = compute_centered_logits(Z, groups_map.get(0.72, np.ones(len(Z), dtype=int)), W_c, b_c, labels)
-        lp60, _ = compute_centered_logits(Z, groups_map.get(0.60, np.ones(len(Z), dtype=int)), W_c, b_c, labels)
-        return (w85 * lp85 + w72 * lp72 + w60 * lp60).astype(np.float32)
-
-    tracker_test = HybridDistanceTracker(D_tfidf, texts=test_texts, max_cluster_sz=max_cl) if (run_submission and N_test > 0) else None
-    tracker_unseen = HybridDistanceTracker(D_tfidf_u if ('D_tfidf_u' in locals() and D_tfidf_u is not None) else None, texts=unseen_texts, max_cluster_sz=max_cl) if (run_benchmark and N_unseen > 0) else None
-
-    # Backward-compatible references (using active tracker)
-    active_tracker = tracker_test if tracker_test is not None else tracker_unseen
-    D_neural_sum = active_tracker.D_neural_sum if active_tracker else np.zeros((0, 0), dtype=np.float32)
-    D_neural_weight_total = active_tracker.D_neural_weight_total if active_tracker else 0.0
-    D_hybrid = active_tracker.D_hybrid if active_tracker else np.zeros((0, 0), dtype=np.float32)
-    groups_085 = active_tracker.groups[0.85] if active_tracker else np.zeros(0, dtype=int)
-    groups_072 = active_tracker.groups[0.72] if active_tracker else np.zeros(0, dtype=int)
-    groups_065 = active_tracker.groups[0.65] if active_tracker else np.zeros(0, dtype=int)
-    groups_060 = active_tracker.groups[0.60] if active_tracker else np.zeros(0, dtype=int)
+    tracker_test = HybridDistanceTracker(
+        D_tfidf,
+        texts=test_texts,
+        max_cluster_sz=max_cl,
+        neural_weight=neural_dist_w,
+        thresholds=all_thrs,
+        topic_max_df=topic_max_df,
+        topic_min_df=topic_min_df,
+        topic_ngram_range=topic_ngrams,
+    ) if (run_submission and N_test > 0) else None
+    tracker_unseen = HybridDistanceTracker(
+        D_tfidf_u if ('D_tfidf_u' in locals() and D_tfidf_u is not None) else None,
+        texts=unseen_texts,
+        max_cluster_sz=max_cl,
+        neural_weight=neural_dist_w,
+        thresholds=all_thrs,
+        topic_max_df=topic_max_df,
+        topic_min_df=topic_min_df,
+        topic_ngram_range=topic_ngrams,
+    ) if (run_benchmark and N_unseen > 0) else None
 
     def update_hybrid_groups(Z_te_mat: Optional[np.ndarray], ckpt_scale: float, Z_u_mat: Optional[np.ndarray] = None):
-        nonlocal D_hybrid, groups_085, groups_072, groups_065, groups_060, D_neural_weight_total
         if tracker_test is not None and Z_te_mat is not None and len(Z_te_mat) > 0:
             tracker_test.update(Z_te_mat, ckpt_scale)
-            D_hybrid = tracker_test.D_hybrid
-            D_neural_weight_total = tracker_test.D_neural_weight_total
-            groups_085 = tracker_test.groups[0.85]
-            groups_072 = tracker_test.groups[0.72]
-            groups_065 = tracker_test.groups[0.65]
-            groups_060 = tracker_test.groups[0.60]
         if tracker_unseen is not None and Z_u_mat is not None and len(Z_u_mat) > 0:
             tracker_unseen.update(Z_u_mat, ckpt_scale)
-            if tracker_test is None:
-                D_hybrid = tracker_unseen.D_hybrid
-                D_neural_weight_total = tracker_unseen.D_neural_weight_total
-                groups_085 = tracker_unseen.groups[0.85]
-                groups_072 = tracker_unseen.groups[0.72]
-                groups_065 = tracker_unseen.groups[0.65]
-                groups_060 = tracker_unseen.groups[0.60]
 
     has_neural = len(ckpts) > 0 and not is_smoke
     spectral_blocks_tr: List[np.ndarray] = []
@@ -846,13 +913,44 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             prior_scale: float,
             d_target: int = 256,
             se_floor: float = 0.10,
+            ckpt_dir: Optional[Path] = None,
         ) -> None:
             if not use_stat_heads:
                 return
             res = None
             if wpca_bundle is not None and model_key in wpca_bundle:
                 res = wpca_bundle[model_key]
-            elif len(Z_tr_mat) > 0:
+            else:
+                cand_dirs: List[Path] = []
+                for raw_d in (
+                    ckpt_dir,
+                    ckpt_dir.parent if ckpt_dir is not None else None,
+                    ckpts.get(model_key),
+                    ckpts[model_key].parent if model_key in ckpts else None,
+                ):
+                    if raw_d is not None:
+                        p_d = Path(raw_d)
+                        if p_d not in cand_dirs:
+                            cand_dirs.append(p_d)
+                for d in cand_dirs:
+                    npz_p = d / "wPCA_bank.npz"
+                    if npz_p.exists():
+                        try:
+                            loaded_res = load_wpca_npz(npz_p)
+                            expected_dim = (
+                                Z_te_mat.shape[1]
+                                if len(Z_te_mat) > 0
+                                else (Z_u_mat.shape[1] if Z_u_mat is not None and len(Z_u_mat) > 0 else loaded_res["W"].shape[0])
+                            )
+                            if loaded_res["W"].shape[0] != expected_dim:
+                                print(f"[Pipeline] Skipping {npz_p} (dim={loaded_res['W'].shape[0]} != Z dim={expected_dim})")
+                                continue
+                            res = loaded_res
+                            print(f"[Pipeline] Loaded per-checkpoint wPCA bank for {model_key} from {npz_p}")
+                            break
+                        except Exception as e:
+                            print(f"[Pipeline] Note: Could not load {npz_p}: {e}")
+            if res is None and len(Z_tr_mat) > 0:
                 res = fit_shared_gaussian_lowram(Z_tr_mat, y_sub, prompts_sub, d_target=d_target, se_floor=se_floor)
                 wpca_bundle_export[model_key] = res
 
@@ -902,6 +1000,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             prior_default: float = 0.50,
             se_default: float = 0.25,
             auto_align: bool = True,
+            ckpt_dir: Optional[Path] = None,
         ) -> None:
             twin_ratio = get_model_twin_ratio(model_key, default=0.25)
             w_p = w_tot * (1.0 - twin_ratio)
@@ -918,7 +1017,10 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                 if auto_align:
                     eff_labels, lp_u, solo_bacc = _auto_align_labels_on_unseen(
                         Z_u, W_p, b_p, W_c, b_c, ckpt_labels,
-                        tracker_unseen, y_unseen, w_p, w_c, (w85, w72, w60), compute_multires_centered_blend,
+                        tracker_unseen, y_unseen, w_p, w_c, centered_wts, compute_multires_centered_blend,
+                        min_cluster_size=min_centered_sz,
+                        thresholds=centered_thrs,
+                        max_cluster_size=max_cl,
                     )
                     align_tag = "canonical" if eff_labels == list(LABELS) else "alphabetical" if eff_labels == sorted(LABELS) else "custom"
                     print(f"[Pipeline] {model_key}: solo unseen BAcc = {solo_bacc:.4f} (alignment: {align_tag})")
@@ -927,7 +1029,11 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                         gate_passed = False
                 else:
                     lp_u_p = log_softmax(align_cols(Z_u @ W_p.T + b_p, eff_labels))
-                    lp_u_c = compute_multires_centered_blend(Z_u, tracker_unseen.groups, W_c, b_c, eff_labels, weights=(w85, w72, w60)) if (W_c is not None and tracker_unseen is not None) else None
+                    lp_u_c = compute_multires_centered_blend(
+                        Z_u, tracker_unseen.groups, W_c, b_c, eff_labels,
+                        weights=centered_wts, thresholds=centered_thrs,
+                        min_cluster_size=min_centered_sz, max_cluster_size=max_cl,
+                    ) if (W_c is not None and tracker_unseen is not None) else None
                     lp_u = _combine_plain_and_twin_lp(lp_u_p, lp_u_c, w_p, w_c)
 
             pr_sc = prior_scales.get(model_key, prior_default)
@@ -943,12 +1049,17 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                     prior_scale=pr_sc,
                     d_target=256,
                     se_floor=se_floors.get(model_key, se_default),
+                    ckpt_dir=ckpt_dir,
                 )
                 if W_p is not None:
                     lp_m_te = np.zeros((0, K), dtype=np.float32)
                     if run_submission and len(Z_te) == N_test and N_test > 0:
                         lp_p = log_softmax(align_cols(Z_te @ W_p.T + b_p, eff_labels))
-                        lp_c_te = compute_multires_centered_blend(Z_te, tracker_test.groups, W_c, b_c, eff_labels, weights=(w85, w72, w60)) if (W_c is not None and tracker_test is not None) else None
+                        lp_c_te = compute_multires_centered_blend(
+                            Z_te, tracker_test.groups, W_c, b_c, eff_labels,
+                            weights=centered_wts, thresholds=centered_thrs,
+                            min_cluster_size=min_centered_sz, max_cluster_size=max_cl,
+                        ) if (W_c is not None and tracker_test is not None) else None
                         lp_m_te = _combine_plain_and_twin_lp(lp_p, lp_c_te, w_p, w_c)
                     lp_m_u = lp_u if (run_benchmark and N_unseen > 0 and len(lp_u) == N_unseen) else np.zeros((0, K), dtype=np.float32)
                     auditor.add_model(disp_name, weight=w_tot, unseen_log_probs=lp_m_u, test_log_probs=lp_m_te)
@@ -966,9 +1077,10 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                 w_p, w_c = w_tot * (1.0 - twin_ratio), w_tot * twin_ratio
                 P_p_acc = np.zeros((N_test, K), dtype=np.float64)
                 P_c_acc = np.zeros((N_test, K), dtype=np.float64)
+                cnt_c_te = np.zeros(N_test, dtype=np.float64)
                 P_u_p_acc = np.zeros((N_unseen, K), dtype=np.float64)
                 P_u_c_acc = np.zeros((N_unseen, K), dtype=np.float64)
-                has_any_c = False
+                cnt_c_u = np.zeros(N_unseen, dtype=np.float64)
                 Z_te_last = np.zeros((0, 4096), dtype=np.float32)
                 Z_u_last = np.zeros((0, 4096), dtype=np.float32)
                 Z_tr_last = np.zeros((0, 4096), dtype=np.float32)
@@ -997,20 +1109,50 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                         if f_Wp is not None:
                             P_p_acc += softmax(align_cols(f_Z_te @ f_Wp.T + f_bp, f_lbls), axis=1) / len(fold_dirs)
                         if f_Wc is not None and tracker_test is not None:
-                            has_any_c = True
-                            P_c_acc += softmax(compute_multires_centered_blend(f_Z_te, tracker_test.groups, f_Wc, f_bc, f_lbls, weights=(w85, w72, w60)), axis=1) / len(fold_dirs)
+                            lp_c_te_f = compute_multires_centered_blend(
+                                f_Z_te, tracker_test.groups, f_Wc, f_bc, f_lbls,
+                                weights=centered_wts, thresholds=centered_thrs,
+                                min_cluster_size=min_centered_sz, max_cluster_size=max_cl,
+                            )
+                            act_f = np.ptp(lp_c_te_f, axis=1) > 1e-6
+                            if act_f.any():
+                                P_c_acc[act_f] += softmax(lp_c_te_f[act_f], axis=1)
+                                cnt_c_te[act_f] += 1.0
                     if run_benchmark and len(f_Z_u) > 0:
                         if f_Wp is not None:
                             P_u_p_acc += softmax(align_cols(f_Z_u @ f_Wp.T + f_bp, f_lbls), axis=1) / len(fold_dirs)
                         if f_Wc is not None and tracker_unseen is not None:
-                            has_any_c = True
-                            P_u_c_acc += softmax(compute_multires_centered_blend(f_Z_u, tracker_unseen.groups, f_Wc, f_bc, f_lbls, weights=(w85, w72, w60)), axis=1) / len(fold_dirs)
+                            lp_c_u_f = compute_multires_centered_blend(
+                                f_Z_u, tracker_unseen.groups, f_Wc, f_bc, f_lbls,
+                                weights=centered_wts, thresholds=centered_thrs,
+                                min_cluster_size=min_centered_sz, max_cluster_size=max_cl,
+                            )
+                            act_u_f = np.ptp(lp_c_u_f, axis=1) > 1e-6
+                            if act_u_f.any():
+                                P_u_c_acc[act_u_f] += softmax(lp_c_u_f[act_u_f], axis=1)
+                                cnt_c_u[act_u_f] += 1.0
                     trunk_obj.restore_weights(f_backup)
                     del f_backup, f_heads
                 trunk_obj.set_final_norm(False)
-                apply_wpca_and_spectral(ckpt_key, Z_te_last, Z_tr_last, Z_u_last if N_unseen > 0 else None, dp_weights.get(dp_key or ckpt_key, dp_def), prior_scales.get(ckpt_key, prior_def), se_floor=se_floors.get(ckpt_key, se_def))
-                lp_m_te = _combine_plain_and_twin_lp(np.log(np.clip(P_p_acc, 1e-9, 1.0)), np.log(np.clip(P_c_acc, 1e-9, 1.0)) if has_any_c else None, w_p, w_c) if (run_submission and N_test > 0) else np.zeros((0, K), dtype=np.float32)
-                lp_m_u = _combine_plain_and_twin_lp(np.log(np.clip(P_u_p_acc, 1e-9, 1.0)), np.log(np.clip(P_u_c_acc, 1e-9, 1.0)) if has_any_c else None, w_p, w_c) if (run_benchmark and N_unseen > 0) else np.zeros((0, K), dtype=np.float32)
+                apply_wpca_and_spectral(
+                    ckpt_key, Z_te_last, Z_tr_last, Z_u_last if N_unseen > 0 else None,
+                    dp_weights.get(dp_key or ckpt_key, dp_def),
+                    prior_scales.get(ckpt_key, prior_def),
+                    se_floor=se_floors.get(ckpt_key, se_def),
+                    ckpt_dir=target_dir,
+                )
+                active_c_te = cnt_c_te > 0.0
+                lp_c_te_comb = None
+                if active_c_te.any():
+                    lp_c_te_comb = np.zeros((N_test, K), dtype=np.float32)
+                    lp_c_te_comb[active_c_te] = np.log(np.clip(P_c_acc[active_c_te] / cnt_c_te[active_c_te][:, None], 1e-9, 1.0)).astype(np.float32)
+                active_c_u = cnt_c_u > 0.0
+                lp_c_u_comb = None
+                if active_c_u.any():
+                    lp_c_u_comb = np.zeros((N_unseen, K), dtype=np.float32)
+                    lp_c_u_comb[active_c_u] = np.log(np.clip(P_u_c_acc[active_c_u] / cnt_c_u[active_c_u][:, None], 1e-9, 1.0)).astype(np.float32)
+                lp_m_te = _combine_plain_and_twin_lp(np.log(np.clip(P_p_acc, 1e-9, 1.0)), lp_c_te_comb, w_p, w_c) if (run_submission and N_test > 0) else np.zeros((0, K), dtype=np.float32)
+                lp_m_u = _combine_plain_and_twin_lp(np.log(np.clip(P_u_p_acc, 1e-9, 1.0)), lp_c_u_comb, w_p, w_c) if (run_benchmark and N_unseen > 0) else np.zeros((0, K), dtype=np.float32)
                 auditor.add_model(disp_name, weight=w_tot, unseen_log_probs=lp_m_u, test_log_probs=lp_m_te)
                 return
 
@@ -1036,6 +1178,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                 Z_te=Z_te, Z_u=Z_u, Z_tr=Z_tr, W_p=W_p, b_p=b_p, W_c=W_c, b_c=b_c,
                 ckpt_labels=meta["labels"], w_tot=get_model_weight(ckpt_key, default=weight_def),
                 dp_key=dp_key, dp_default=dp_def, prior_default=prior_def, se_default=se_def, auto_align=auto_align,
+                ckpt_dir=target_dir,
             )
             trunk_obj.restore_weights(backup)
             trunk_obj.set_final_norm(False)
@@ -1202,6 +1345,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                 Z_te=Z_te_deb, Z_u=Z_u_deb, Z_tr=Z_tr_deb, W_p=W_p_deb, b_p=b_p_deb, W_c=W_c_deb, b_c=b_c_deb,
                 ckpt_labels=deb_labels, w_tot=get_model_weight(deb_key, default=0.28),
                 dp_key="deberta", dp_default=0.20, prior_default=0.80, se_default=0.10, auto_align=False,
+                ckpt_dir=deb_dir,
             )
             del Z_tr_deb, Z_te_deb, Z_u_deb
             gc.collect()
@@ -1272,6 +1416,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                         w_tot=get_model_weight("bge_m3", default=0.23),
                         dp_key="bge_m3", dp_default=0.10, prior_default=0.60, se_default=0.20,
                         auto_align=False,
+                        ckpt_dir=bge_dir,
                     )
                 else:
                     print("[Pipeline] BGE-M3 classification head not found; embeddings utilized for distance graph.")
@@ -1431,6 +1576,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
     train_ref_texts = train_sub_texts if len(train_sub_texts) > 0 else (df_train["text"].fillna("").astype(str).tolist() if df_train is not None and "text" in df_train.columns else [])
     train_ref_y = y_sub if len(y_sub) > 0 else (df_train["model"].values if df_train is not None and "model" in df_train.columns else np.array([], dtype=int))
 
+    rep_thr = float(post_cfg_eff.get("cluster_repulsion_threshold", rep_thr))
+
     # Run full inference pipeline on TEST (if run_submission)
     if run_submission and N_test > 0:
         P_final = run_full_inference_pipeline(
@@ -1445,6 +1592,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             train_texts=train_ref_texts,
             y_train=train_ref_y,
             train_prior=train_prior,
+            groups=tracker_test.groups.get(rep_thr) if tracker_test is not None else None,
         )
     else:
         P_final = np.ones((N_test, K), dtype=np.float32) / float(K)
@@ -1464,6 +1612,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             train_texts=train_ref_texts,
             y_train=train_ref_y,
             train_prior=train_prior,
+            groups=tracker_unseen.groups.get(rep_thr) if tracker_unseen is not None else None,
         )
 
         raw_unseen_bacc = float(balanced_accuracy_score(y_unseen, P_mix_u.argmax(axis=1)))

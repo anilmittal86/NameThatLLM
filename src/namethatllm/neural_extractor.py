@@ -319,7 +319,15 @@ def resolve_head_tensors(heads_dict: dict) -> Tuple[Optional[np.ndarray], Option
 
     return W_p, b_p, W_c, b_c
 
-def compute_centered_logits(Z_test: np.ndarray, groups: np.ndarray, W_c: np.ndarray, b_c: np.ndarray, src_labels: list) -> Tuple[np.ndarray, np.ndarray]:
+def compute_centered_logits(
+    Z_test: np.ndarray,
+    groups: np.ndarray,
+    W_c: np.ndarray,
+    b_c: np.ndarray,
+    src_labels: list,
+    min_cluster_size: int = 2,
+    max_cluster_size: int = 18,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Computes prompt-topic centered twin logits for valid multi-sample clusters."""
     N = len(Z_test)
     out_lp = np.zeros((N, K), dtype=np.float64)
@@ -328,7 +336,7 @@ def compute_centered_logits(Z_test: np.ndarray, groups: np.ndarray, W_c: np.ndar
     _, inv_g = np.unique(np.asarray(groups, dtype=str), return_inverse=True)
     safe_g = inv_g + 1
     sz = np.bincount(safe_g)[safe_g]
-    valid = (sz >= 2) & (sz <= 18)
+    valid = (sz >= int(min_cluster_size)) & (sz <= int(max_cluster_size))
     if not valid.any():
         return out_lp, valid
     Zc = Z_test.copy()

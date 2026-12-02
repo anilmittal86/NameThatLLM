@@ -41,9 +41,11 @@ from .wpca_gaussian import (
     transform_lowram,
     ExactAuthorPosterior,
     split_oversized_clusters_dist,
+    compute_topic_distance_matrix,
     scores_exact_dp,
     train_and_save_wpca,
     load_wpca_params,
+    load_wpca_npz,
     save_wpca_bundle,
     load_wpca_bundle,
 )
@@ -69,6 +71,7 @@ from .postprocess import (
     build_orthographic_penalty_matrix,
     apply_unified_handwriting_shield,
     apply_curly_quote_shield,
+    apply_cluster_uniqueness_repulsion,
     damped_sinkhorn,
     sinkhorn_balancing,
     generate_submission
@@ -90,15 +93,15 @@ __all__ = [
     "forward_and_pool_batch", "load_head_file", "resolve_head_tensors", "merge_lora", "in_place_copy",
     "compute_centered_logits", "UniversalLoRATrunkLoader", "read_checkpoint_meta", "extract_deberta_checkpoint",
     "fit_shared_gaussian_lowram", "transform_lowram", "ExactAuthorPosterior",
-    "split_oversized_clusters_dist", "scores_exact_dp", "train_and_save_wpca", "load_wpca_params",
-    "save_wpca_bundle", "load_wpca_bundle",
+    "split_oversized_clusters_dist", "compute_topic_distance_matrix", "scores_exact_dp", "train_and_save_wpca", "load_wpca_params",
+    "load_wpca_npz", "save_wpca_bundle", "load_wpca_bundle",
     "fit_joint_spectral_bank", "make_spectral_blocks", "project_spectral_block", "save_spectral_params",
     "load_spectral_params", "train_and_save_spectral_bank", "predict_spectral_bank",
     "MultiLayerLoRAClassifier", "compute_two_stage_loss", "PromptGroupBatchSampler",
     "export_compatible_checkpoint", "run_training_pipeline",
     "blend_main_and_complementary", "apply_claude_specialist_gate",
     "build_orthographic_penalty_matrix", "apply_unified_handwriting_shield",
-    "apply_curly_quote_shield", "damped_sinkhorn", "sinkhorn_balancing", "generate_submission",
+    "apply_curly_quote_shield", "apply_cluster_uniqueness_repulsion", "damped_sinkhorn", "sinkhorn_balancing", "generate_submission",
     "_text_hash", "build_unseen_holdout_dataset", "UnseenStepwiseAuditor",
     "run_submission_pipeline", "auto_align_and_verify_head"
 ]

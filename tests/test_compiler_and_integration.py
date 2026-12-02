@@ -15,8 +15,13 @@ import tempfile
 import pandas as pd
 import numpy as np
 
-from namethatllm.config import LABELS, K
-from namethatllm.pipeline import run_submission_pipeline
+from namethatllm.config import LABELS, K, log_softmax
+from namethatllm.neural_extractor import compute_centered_logits
+from namethatllm.pipeline import (
+    HybridDistanceTracker,
+    compute_multires_centered_blend,
+    run_submission_pipeline,
+)
 from scripts.compile_notebook import compile_notebook
 
 class TestCompilerAndIntegration(unittest.TestCase):
@@ -677,6 +682,120 @@ class TestCompilerAndIntegration(unittest.TestCase):
         ]
         for em in expected_models:
             self.assertIn(em, ms, f"Missing required model {em} in kernel-metadata.json")
+
+    def test_hybrid_tracker_order_independent_when_neural_weight_zero(self):
+        texts = [
+            "Quantum chromodynamics confines quarks inside hadrons at low energy.",
+            "Renaissance painting introduced linear perspective and chiaroscuro lighting.",
+            "Hadron colliders probe parton distributions inside protons.",
+            "Perspective projection transforms three dimensional geometry onto canvas.",
+        ]
+        tracker = HybridDistanceTracker(D_init=None, texts=texts, max_cluster_sz=14, neural_weight=0.0)
+        D_before = tracker.D_hybrid.copy()
+        groups_before = {thr: g.copy() for thr, g in tracker.groups.items()}
+
+        rng = np.random.RandomState(123)
+        Z_random = rng.randn(len(texts), 32).astype(np.float32)
+        tracker.update(Z_random, ckpt_scale=1.5)
+
+        self.assertTrue(np.array_equal(tracker.D_hybrid, D_before))
+        self.assertEqual(tracker.D_neural_weight_total, 0.0)
+        for thr, g_before in groups_before.items():
+            self.assertTrue(np.array_equal(tracker.groups[thr], g_before))
+
+    def test_multires_centered_blend_no_dilution_and_min_size(self):
+        rng = np.random.RandomState(7)
+        Z = rng.randn(6, 16).astype(np.float32)
+        W_c = rng.randn(K, 16).astype(np.float32)
+        b_c = rng.randn(K).astype(np.float32)
+
+        groups_map = {
+            0.90: np.array([1, 1, 1, 1, 2, 3], dtype=int),
+            0.85: np.array([1, 2, 3, 4, 5, 6], dtype=int),
+            0.78: np.array([1, 2, 3, 4, 5, 6], dtype=int),
+        }
+
+        lp_90, act_90 = compute_centered_logits(Z, groups_map[0.90], W_c, b_c, LABELS, min_cluster_size=4)
+        self.assertTrue(np.array_equal(act_90, np.array([True, True, True, True, False, False])))
+
+        out = compute_multires_centered_blend(
+            Z, groups_map, W_c, b_c, LABELS,
+            weights=(0.50, 0.30, 0.20),
+            thresholds=(0.90, 0.85, 0.78),
+            min_cluster_size=4,
+            max_cluster_size=18,
+        )
+        expected_active = log_softmax(lp_90[:4], axis=1)
+        self.assertTrue(np.allclose(out[:4], expected_active, atol=1e-5))
+        self.assertFalse(np.allclose(out[:4], 0.50 * lp_90[:4]))
+        self.assertTrue(np.array_equal(out[4:], np.zeros((2, K), dtype=np.float32)))
+
+        # Verify min_cluster_size=4 suppresses a 3-row cluster whereas min_cluster_size=3 activates it
+        groups_3 = {
+            0.90: np.array([1, 1, 1, 2, 3, 4], dtype=int),
+            0.85: np.array([1, 2, 3, 4, 5, 6], dtype=int),
+            0.78: np.array([1, 2, 3, 4, 5, 6], dtype=int),
+        }
+        out_min4 = compute_multires_centered_blend(
+            Z, groups_3, W_c, b_c, LABELS,
+            thresholds=(0.90, 0.85, 0.78),
+            min_cluster_size=4,
+        )
+        out_min3 = compute_multires_centered_blend(
+            Z, groups_3, W_c, b_c, LABELS,
+            thresholds=(0.90, 0.85, 0.78),
+            min_cluster_size=3,
+        )
+        self.assertTrue(np.array_equal(out_min4, np.zeros((6, K), dtype=np.float32)))
+        self.assertGreater(float(np.ptp(out_min3[0])), 1e-4)
+        self.assertTrue(np.array_equal(out_min3[3:], np.zeros((3, K), dtype=np.float32)))
+
+    def test_kaggle_3row_submission_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            train_rows = [
+                {
+                    "id": i,
+                    "prompt_id": 1 + (i // len(LABELS)),
+                    "model": m,
+                    "text": f"Reference training sample {i} by {m} discussing astronomy and telescopes.",
+                }
+                for i, m in enumerate(LABELS * 2)
+            ]
+            train_csv = tmp_path / "train.csv"
+            pd.DataFrame(train_rows).to_csv(train_csv, index=False)
+
+            test_csv = tmp_path / "test.csv"
+            pd.DataFrame([
+                {"id": 10, "prompt_id": 99, "text": "the and is of"},
+                {"id": 11, "prompt_id": 99, "text": "Short passage with stopwords and only common tokens."},
+                {"id": 12, "prompt_id": 100, "text": "Another brief commit-time sample passage for Kaggle verification."},
+            ]).to_csv(test_csv, index=False)
+
+            prod_cfg = json.loads((self.repo_root / "configs" / "production_ensemble.json").read_text(encoding="utf-8"))
+            prod_cfg.update({
+                "train_path": str(train_csv),
+                "test_path": str(test_csv),
+                "working_dir": str(tmp_path),
+                "input_dir": str(tmp_path),
+                "run_benchmark": False,
+                "run_submission": True,
+                "lock_prior_weights": True,
+            })
+
+            os.environ["NTL_SMOKE"] = "1"
+            try:
+                df_sub, parquet_path = run_submission_pipeline(prod_cfg)
+                self.assertTrue(parquet_path.exists())
+                self.assertEqual(len(df_sub), 3)
+                self.assertListEqual(list(df_sub.columns), ["id", "model"])
+                self.assertFalse(df_sub["model"].isna().any())
+                self.assertTrue(df_sub["model"].isin(LABELS).all())
+                readback = pd.read_parquet(parquet_path)
+                self.assertEqual(len(readback), 3)
+                self.assertListEqual(list(readback["id"]), [10, 11, 12])
+            finally:
+                os.environ.pop("NTL_SMOKE", None)
 
 if __name__ == "__main__":
     unittest.main()

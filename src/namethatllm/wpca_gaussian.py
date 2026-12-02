@@ -13,6 +13,7 @@ from scipy.spatial.distance import squareform
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.special import logsumexp
 from sklearn.covariance import ledoit_wolf_shrinkage
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 from .config import K
 
@@ -114,29 +115,37 @@ def transform_lowram(X_f32: np.ndarray, prm: dict, batch_rows: int = 1000) -> np
         U_out[s : s + batch_rows] = chunk.astype(np.float64)
     return U_out
 
-def split_oversized_clusters_dist(D: np.ndarray, groups: np.ndarray, max_cluster_size: int = 14) -> np.ndarray:
-    """Recursively splits clusters with size > max_cluster_size to prevent bitmask DP overflow."""
+def split_oversized_clusters_dist(D: np.ndarray, groups: np.ndarray, max_cluster_size: int = 18) -> np.ndarray:
+    """Recursively splits clusters with size > max_cluster_size by complete-linkage distance."""
     if len(groups) < 2:
         return groups.copy()
+    max_sz = max(1, int(max_cluster_size))
     new_groups = np.zeros(len(groups), dtype=np.int64)
     next_id = 1
+
+    def _split_rows(rows: np.ndarray):
+        if len(rows) <= max_sz:
+            yield rows
+            return
+        D_sub = D[np.ix_(rows, rows)].copy()
+        np.fill_diagonal(D_sub, 0.0)
+        D_sub = np.clip(0.5 * (D_sub + D_sub.T), 0.0, None)
+        d_condensed = squareform(D_sub, checks=False)
+        sub_labels = fcluster(linkage(d_condensed, method="complete"), t=2, criterion="maxclust")
+        uniq = np.unique(sub_labels)
+        if len(uniq) <= 1:
+            n_chunks = int(np.ceil(len(rows) / max_sz))
+            for chunk in np.array_split(rows, n_chunks):
+                if len(chunk) > 0:
+                    yield chunk
+            return
+        for sg in uniq:
+            yield from _split_rows(rows[sub_labels == sg])
+
     for g in np.unique(groups):
-        rows = np.flatnonzero(groups == g)
-        if len(rows) <= max_cluster_size:
-            new_groups[rows] = next_id
+        for part in _split_rows(np.flatnonzero(groups == g)):
+            new_groups[part] = next_id
             next_id += 1
-        else:
-            n_sub = int(np.ceil(len(rows) / max_cluster_size))
-            D_sub = D[np.ix_(rows, rows)].copy()
-            np.fill_diagonal(D_sub, 0.0)
-            D_sub = np.clip(0.5 * (D_sub + D_sub.T), 0.0, None)
-            d_condensed = squareform(D_sub, checks=False)
-            sub_labels = fcluster(linkage(d_condensed, method='average'), t=n_sub, criterion='maxclust')
-            for sg in np.unique(sub_labels):
-                s_rows = rows[sub_labels == sg]
-                for start in range(0, len(s_rows), max_cluster_size):
-                    new_groups[s_rows[start : start + max_cluster_size]] = next_id
-                    next_id += 1
     return new_groups
 
 @lru_cache(maxsize=4)
@@ -351,4 +360,77 @@ def load_wpca_bundle(path: Any) -> Dict[str, dict]:
         }
     print(f"[wPCA] Loaded {len(bundle)} models from wPCA bundle at {path}: {list(bundle.keys())}")
     return bundle
+
+
+def compute_topic_distance_matrix(
+    texts: List[str],
+    max_df: float = 0.15,
+    min_df: int = 2,
+    ngram_range: Tuple[int, int] = (1, 1),
+    max_features: int = 100000,
+) -> np.ndarray:
+    """Computes symmetric content-word TF-IDF cosine distance matrix in [0, 1] with zero diagonal."""
+    n = len(texts)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float32)
+    if n == 1:
+        return np.zeros((1, 1), dtype=np.float32)
+    clean_texts = [str(t or "") for t in texts]
+    eff_min_df = 1 if n < 60 else int(min_df)
+    eff_max_df = 1.0 if n < 60 else float(max_df)
+    try:
+        vec = TfidfVectorizer(
+            stop_words="english",
+            sublinear_tf=True,
+            ngram_range=tuple(ngram_range),
+            min_df=eff_min_df,
+            max_df=eff_max_df,
+            max_features=int(max_features),
+            dtype=np.float32,
+        )
+        X = vec.fit_transform(clean_texts)
+    except ValueError:
+        try:
+            vec = TfidfVectorizer(
+                sublinear_tf=True,
+                min_df=1,
+                max_df=1.0,
+                max_features=int(max_features),
+                dtype=np.float32,
+            )
+            X = vec.fit_transform(clean_texts)
+        except ValueError:
+            D = np.ones((n, n), dtype=np.float32)
+            np.fill_diagonal(D, 0.0)
+            return D
+    D = np.clip(1.0 - (X @ X.T).toarray(), 0.0, 1.0).astype(np.float32)
+    np.fill_diagonal(D, 0.0)
+    return D
+
+
+def load_wpca_npz(path: Any) -> dict:
+    """Loads per-checkpoint wPCA_bank.npz arrays with required-key and finiteness checks."""
+    required_keys = ("mx", "sx", "W", "m", "lam", "V_top64")
+    with np.load(str(path), allow_pickle=False) as z:
+        missing = [k for k in required_keys if k not in z]
+        if missing:
+            raise ValueError(f"Invalid wPCA_bank.npz at {path}: missing required keys {missing}")
+        out = {
+            "mx": np.asarray(z["mx"], dtype=np.float32),
+            "sx": np.asarray(z["sx"], dtype=np.float32),
+            "W": np.asarray(z["W"], dtype=np.float32),
+            "V_top64": np.asarray(z["V_top64"], dtype=np.float32),
+            "m": np.asarray(z["m"], dtype=np.float64),
+            "lam": np.asarray(z["lam"], dtype=np.float64),
+            "T1": float(z["T1"].item()) if "T1" in z else 2.40,
+            "Tg": float(z["Tg"].item()) if "Tg" in z else 2.35,
+            "ae": float(z["ae"].item()) if "ae" in z else 0.10,
+        }
+    for k in required_keys:
+        if not np.all(np.isfinite(out[k])):
+            raise ValueError(f"Non-finite values in wPCA_bank.npz key '{k}' at {path}")
+    for sk in ("T1", "Tg", "ae"):
+        if not np.isfinite(out[sk]):
+            raise ValueError(f"Non-finite scalar '{sk}' in wPCA_bank.npz at {path}")
+    return out
 

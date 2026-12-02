@@ -21,11 +21,11 @@ import pandas as pd
 from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.distance import squareform
 from scipy.cluster.hierarchy import linkage, fcluster
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import GroupKFold, KFold
 
 from .config import LABELS, K, LAB2I, softmax, log_softmax
+from .wpca_gaussian import compute_topic_distance_matrix
 from .postprocess import apply_claude_specialist_gate, damped_sinkhorn
 
 
@@ -377,10 +377,7 @@ def build_unseen_holdout_dataset(
 
                         if needs_clustering:
                             try:
-                                tfidf = TfidfVectorizer(stop_words="english", max_features=10000, sublinear_tf=True)
-                                X_tfidf = tfidf.fit_transform(df_bench["text"].fillna("").tolist())
-                                D = 1.0 - (X_tfidf @ X_tfidf.T).toarray().clip(0.0, 1.0)
-                                np.fill_diagonal(D, 0.0)
+                                D = compute_topic_distance_matrix(df_bench["text"].fillna("").tolist())
                                 cond_d = squareform(D, checks=False)
                                 clusters = fcluster(linkage(cond_d, method="average"), t=0.85, criterion="distance")
                             except Exception:
@@ -535,13 +532,10 @@ def build_unseen_holdout_dataset(
     if "id" not in df_unseen.columns:
         df_unseen["id"] = [f"unseen_{i}" for i in range(len(df_unseen))]
 
-    # Compute valid stopword TF-IDF average-linkage clusters (t=0.85) so prompt_id is positive integer 1..G
+    # Compute valid content-word TF-IDF average-linkage clusters (t=0.85) so prompt_id is positive integer 1..G
     if len(df_unseen) >= 2:
         try:
-            tfidf = TfidfVectorizer(stop_words="english", max_features=10000, sublinear_tf=True)
-            X_tfidf = tfidf.fit_transform(df_unseen["text"].fillna("").tolist())
-            D = 1.0 - (X_tfidf @ X_tfidf.T).toarray().clip(0.0, 1.0)
-            np.fill_diagonal(D, 0.0)
+            D = compute_topic_distance_matrix(df_unseen["text"].fillna("").tolist())
             cond_d = squareform(D, checks=False)
             clusters = fcluster(linkage(cond_d, method="average"), t=0.85, criterion="distance")
         except Exception:

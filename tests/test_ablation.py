@@ -531,14 +531,14 @@ def test_combine_plain_and_twin_lp_preserves_singleton_temperature():
     out_none = _combine_plain_and_twin_lp(lp_p, None, 0.35, 0.10)
     np.testing.assert_allclose(out_none, log_softmax(lp_p, axis=1), atol=1e-6)
 
-    # 2. lp_twin is zeros (singleton rows): scaled by w_plain / w_tot so w_tot * out == w_plain * lp_p
+    # 2. lp_twin is zeros (singleton rows): preserves exact calibrated log_softmax without scaling
     out_zeros = _combine_plain_and_twin_lp(lp_p, lp_twin_zeros, 0.35, 0.10)
-    np.testing.assert_allclose(0.45 * out_zeros, 0.35 * log_softmax(lp_p, axis=1), atol=1e-6)
+    np.testing.assert_allclose(out_zeros, log_softmax(lp_p, axis=1), atol=1e-6)
 
-    # 3. Active twin contributes with exact proportional weights
+    # 3. Active twin contributes with normalized log-linear combination
     lp_twin_active = np.random.randn(50, 18)
     out_active = _combine_plain_and_twin_lp(lp_p, lp_twin_active, 0.40, 0.10)
-    expected = (0.40 * log_softmax(lp_p, axis=1) + 0.10 * log_softmax(lp_twin_active, axis=1)) / 0.50
+    expected = log_softmax((0.40 * log_softmax(lp_p, axis=1) + 0.10 * log_softmax(lp_twin_active, axis=1)) / 0.50, axis=1)
     np.testing.assert_allclose(out_active, expected, atol=1e-6)
 
 

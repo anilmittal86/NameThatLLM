@@ -105,8 +105,8 @@ def test_v2_s1best_s2frozen_discovery_and_singleton_safety():
         out = load_v2_multires_log_probs(npz_path, twin_ratio=0.15)
         from scipy.special import log_softmax
 
-        # Row 0 is a singleton -> pure plain (scaled by 1 - twin_ratio inside _combine_plain_and_twin_lp)
-        np.testing.assert_allclose(out[0], 0.85 * log_softmax(logits_plain[:1], axis=1)[0], atol=1e-5)
-        # Row 1 is an active cluster -> blends plain + centered
-        expected_1 = 0.85 * log_softmax(logits_plain[1:2], axis=1)[0] + 0.15 * log_softmax(centered_lp[1:2], axis=1)[0]
+        # Row 0 is a singleton -> pure plain (exact log_softmax preservation without scaling)
+        np.testing.assert_allclose(out[0], log_softmax(logits_plain[:1], axis=1)[0], atol=1e-5)
+        # Row 1 is an active cluster -> normalized plain + centered log-linear blend
+        expected_1 = log_softmax(0.85 * log_softmax(logits_plain[1:2], axis=1) + 0.15 * log_softmax(centered_lp[1:2], axis=1), axis=1)[0]
         np.testing.assert_allclose(out[1], expected_1, atol=1e-5)
