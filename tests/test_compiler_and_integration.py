@@ -797,6 +797,84 @@ class TestCompilerAndIntegration(unittest.TestCase):
             finally:
                 os.environ.pop("NTL_SMOKE", None)
 
+
+def _write_minimal_smoke_dataset(tmp_path: Path):
+    train_rows = [
+        {
+            "id": i,
+            "prompt_id": 1 + (i // len(LABELS)),
+            "model": m,
+            "text": f"Reference training sample {i} by {m} discussing orbital mechanics and satellites.",
+        }
+        for i, m in enumerate(LABELS * 2)
+    ]
+    train_csv = tmp_path / "train.csv"
+    pd.DataFrame(train_rows).to_csv(train_csv, index=False)
+
+    test_csv = tmp_path / "test.csv"
+    pd.DataFrame([
+        {"id": i, "prompt_id": 99, "text": f"Orbital mechanics satellite trajectory passage {i}."}
+        for i in range(6)
+    ]).to_csv(test_csv, index=False)
+    return train_csv, test_csv
+
+
+def test_local_eval_cache_writes_dict_calibration_and_dynamic_thresholds(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[1]
+    train_csv, test_csv = _write_minimal_smoke_dataset(tmp_path)
+    prod_cfg = json.loads((repo_root / "configs" / "production_ensemble.json").read_text(encoding="utf-8"))
+    prod_cfg.update({
+        "train_path": str(train_csv),
+        "test_path": str(test_csv),
+        "working_dir": str(tmp_path),
+        "input_dir": str(tmp_path),
+        "run_benchmark": False,
+        "run_submission": True,
+        "lock_prior_weights": True,
+    })
+
+    monkeypatch.setenv("NTL_SMOKE", "1")
+    monkeypatch.delenv("KAGGLE_IS_COMPETITION_RERUN", raising=False)
+    df_sub, parquet_path = run_submission_pipeline(prod_cfg)
+    assert parquet_path.exists()
+    assert len(df_sub) == 6
+
+    cache_path = tmp_path / "local_eval_cache.npz"
+    assert cache_path.exists(), "local_eval_cache.npz must serialize cleanly when fitted_art has dict T_m/w_m"
+    with np.load(cache_path, allow_pickle=True) as z:
+        assert "cal_T_m" in z and "cal_w_m" in z and "cal_model_names" in z
+        cal_tm = np.asarray(z["cal_T_m"])
+        cal_wm = np.asarray(z["cal_w_m"])
+        assert cal_tm.ndim == 1 and len(cal_tm) == len(z["cal_model_names"]) >= 1
+        assert cal_wm.ndim == 1 and len(cal_wm) == len(z["cal_model_names"])
+        assert np.all(np.isfinite(cal_tm)) and np.all(np.isfinite(cal_wm))
+        for key in ("groups_090", "groups_085", "groups_078", "repulsion_threshold", "centered_thresholds"):
+            assert key in z, f"Missing expected key {key} in local_eval_cache.npz"
+
+
+def test_competition_rerun_skips_local_eval_cache_only(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[1]
+    train_csv, test_csv = _write_minimal_smoke_dataset(tmp_path)
+    prod_cfg = json.loads((repo_root / "configs" / "production_ensemble.json").read_text(encoding="utf-8"))
+    prod_cfg.update({
+        "train_path": str(train_csv),
+        "test_path": str(test_csv),
+        "working_dir": str(tmp_path),
+        "input_dir": str(tmp_path),
+        "run_benchmark": False,
+        "run_submission": True,
+        "lock_prior_weights": True,
+    })
+
+    monkeypatch.setenv("NTL_SMOKE", "1")
+    monkeypatch.setenv("KAGGLE_IS_COMPETITION_RERUN", "1")
+    df_sub, parquet_path = run_submission_pipeline(prod_cfg)
+    assert len(df_sub) == 6
+    assert parquet_path.exists()
+    assert (tmp_path / "submission.csv").exists()
+    assert not (tmp_path / "local_eval_cache.npz").exists()
+
+
 if __name__ == "__main__":
     unittest.main()
 

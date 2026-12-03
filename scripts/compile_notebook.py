@@ -20,6 +20,7 @@ SUBMISSION_MODULES = [
     "wpca_gaussian.py",
     "spectral_bank.py",
     "neural_extractor.py",
+    "glm_likelihood.py",
     "postprocess.py",
     "ablation.py",
     "pipeline.py",

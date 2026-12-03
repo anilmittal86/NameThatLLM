@@ -49,6 +49,8 @@ def fit_joint_spectral_bank(
     center_C: float = 0.03,
     center_blend: float = 0.35,
     max_cluster_size: int = 14,
+    cluster_threshold: float = 0.65,
+    neural_distance_weight: float = 0.45,
     spectral_u_blocks: Optional[List[np.ndarray]] = None,
     D_tfidf_u: Optional[np.ndarray] = None,
     D_neural_sum_u: Optional[np.ndarray] = None,
@@ -111,10 +113,18 @@ def fit_joint_spectral_bank(
 
     # Prompt-centered test features
     X_spec_te_c = X_spec_te.copy()
-    D_neural_final = D_neural_sum / max(1e-6, D_neural_weight_total) if D_neural_weight_total > 0 else D_tfidf
-    D_hybrid_final = 0.55 * D_tfidf + 0.45 * D_neural_final
-    g65_final = fcluster(linkage(squareform(D_hybrid_final, checks=False), method='average'), t=0.65, criterion='distance') if N_test >= 2 else np.ones(N_test, dtype=int)
-    safe_groups = split_oversized_clusters_dist(D_hybrid_final, g65_final, max_cluster_size=max_cluster_size)
+    w_n = float(np.clip(neural_distance_weight, 0.0, 1.0))
+    if w_n > 0.0 and D_neural_weight_total > 0:
+        D_neural_final = D_neural_sum / max(1e-6, D_neural_weight_total)
+        D_hybrid_final = (1.0 - w_n) * D_tfidf + w_n * D_neural_final
+    else:
+        D_hybrid_final = D_tfidf
+    g_final = (
+        fcluster(linkage(squareform(D_hybrid_final, checks=False), method="average"), t=float(cluster_threshold), criterion="distance")
+        if N_test >= 2
+        else np.ones(N_test, dtype=int)
+    )
+    safe_groups = split_oversized_clusters_dist(D_hybrid_final, g_final, max_cluster_size=max_cluster_size)
 
     if N_test >= 2 and len(np.unique(safe_groups)) > 0:
         for g in np.unique(safe_groups):
@@ -142,11 +152,23 @@ def fit_joint_spectral_bank(
             lp_spec_u_plain = align_cols(lp_spec_u_plain, [LABELS[c] for c in clf_plain.classes_])
 
         X_spec_u_c = X_spec_u.copy()
-        D_neural_u = D_neural_sum_u / max(1e-6, D_neural_weight_total_u) if (D_neural_weight_total_u > 0 and D_neural_sum_u is not None) else (D_tfidf_u if D_tfidf_u is not None else np.zeros((N_unseen, N_unseen), dtype=np.float32))
-        D_hybrid_u = 0.55 * (D_tfidf_u if D_tfidf_u is not None else D_neural_u) + 0.45 * D_neural_u
+        if w_n > 0.0 and D_neural_weight_total_u > 0 and D_neural_sum_u is not None:
+            D_neural_u = D_neural_sum_u / max(1e-6, D_neural_weight_total_u)
+            D_base_u = D_tfidf_u if D_tfidf_u is not None else D_neural_u
+            D_hybrid_u = (1.0 - w_n) * D_base_u + w_n * D_neural_u
+        else:
+            D_hybrid_u = (
+                D_tfidf_u
+                if D_tfidf_u is not None
+                else (
+                    D_neural_sum_u / max(1e-6, D_neural_weight_total_u)
+                    if (D_neural_weight_total_u > 0 and D_neural_sum_u is not None)
+                    else np.zeros((N_unseen, N_unseen), dtype=np.float32)
+                )
+            )
         if N_unseen >= 2 and D_hybrid_u.shape[0] == N_unseen:
-            g65_u = fcluster(linkage(squareform(D_hybrid_u, checks=False), method='average'), t=0.65, criterion='distance')
-            safe_groups_u = split_oversized_clusters_dist(D_hybrid_u, g65_u, max_cluster_size=max_cluster_size)
+            g_u = fcluster(linkage(squareform(D_hybrid_u, checks=False), method="average"), t=float(cluster_threshold), criterion="distance")
+            safe_groups_u = split_oversized_clusters_dist(D_hybrid_u, g_u, max_cluster_size=max_cluster_size)
             for g in np.unique(safe_groups_u):
                 mask = (safe_groups_u == g)
                 if mask.sum() > 1:
@@ -269,6 +291,8 @@ def predict_spectral_bank(
     D_neural_sum: Optional[np.ndarray] = None,
     D_neural_weight_total: float = 0.0,
     max_cluster_size: int = 14,
+    cluster_threshold: float = 0.65,
+    neural_distance_weight: float = 0.45,
 ) -> np.ndarray:
     """
     Pure inference evaluation of Spectral Bank using pre-trained weights.
@@ -289,11 +313,24 @@ def predict_spectral_bank(
     lp_plain = log_softmax(align_cols(X_spec @ W_p.T + b_p, labels))
 
     X_spec_c = X_spec.copy()
-    D_neural = D_neural_sum / max(1e-6, D_neural_weight_total) if (D_neural_weight_total > 0 and D_neural_sum is not None) else D_tfidf
-    D_hybrid = 0.55 * (D_tfidf if D_tfidf is not None else D_neural) + 0.45 * D_neural
+    w_n = float(np.clip(neural_distance_weight, 0.0, 1.0))
+    if w_n > 0.0 and D_neural_weight_total > 0 and D_neural_sum is not None:
+        D_neural = D_neural_sum / max(1e-6, D_neural_weight_total)
+        D_base = D_tfidf if D_tfidf is not None else D_neural
+        D_hybrid = (1.0 - w_n) * D_base + w_n * D_neural
+    else:
+        D_hybrid = (
+            D_tfidf
+            if D_tfidf is not None
+            else (
+                D_neural_sum / max(1e-6, D_neural_weight_total)
+                if (D_neural_weight_total > 0 and D_neural_sum is not None)
+                else None
+            )
+        )
     if N >= 2 and D_hybrid is not None and D_hybrid.shape[0] == N:
-        g65 = fcluster(linkage(squareform(D_hybrid, checks=False), method='average'), t=0.65, criterion='distance')
-        safe_groups = split_oversized_clusters_dist(D_hybrid, g65, max_cluster_size=max_cluster_size)
+        g_cl = fcluster(linkage(squareform(D_hybrid, checks=False), method="average"), t=float(cluster_threshold), criterion="distance")
+        safe_groups = split_oversized_clusters_dist(D_hybrid, g_cl, max_cluster_size=max_cluster_size)
         for g in np.unique(safe_groups):
             mask = (safe_groups == g)
             if mask.sum() > 1:

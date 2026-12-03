@@ -1,7 +1,7 @@
 {
-  "version": "3.1.0",
+  "version": "3.2.0",
   "name": "production_ensemble",
-  "description": "v93: 5-Paradigm L2-Regularized Simplex Ensemble (Qwen3-14B-v2 + Qwen3-8B v5 + BGE-M3 v2 + LinearSVC 4-View + DeBERTa-v3-Large) with bigram max_df=0.15 topic clustering (thresholds 0.90/0.85/0.78), singleton temp fix, damped cavity repulsion (strength=0.35 @ 0.85), and Final Damped Sinkhorn (alpha=0.50)",
+  "description": "v94: v93 5-Paradigm Ensemble + Gated GLM-5.3/Flash User-Prefix Marginal Log-Odds Stage 2.25 (View2B, max_tokens=256, coverage=0.25, glm_plus_fable, beta=1.0)",
   "run_benchmark": false,
   "run_submission": true,
   "lock_prior_weights": true,
@@ -82,7 +82,8 @@
     "cluster_repulsion_iters": 6,
     "cluster_repulsion_damping": 0.5,
     "cluster_repulsion_threshold": 0.85,
-    "cluster_repulsion_min_size": 3
+    "cluster_repulsion_min_size": 3,
+    "glm_likelihood_beta": 1.0
   },
   "model_names": [
     "Qwen3-14B-v2",
@@ -150,5 +151,17 @@
       0.3,
       0.2
     ]
+  },
+  "glm_likelihood": {
+    "enabled": true,
+    "max_tokens": 256,
+    "coverage": 0.25,
+    "queue_policy": "glm_plus_fable",
+    "beta": 1.0,
+    "seq_batch": 8,
+    "shrink_min": 100,
+    "shrink_fixed": 0.5,
+    "total_kaggle_budget_s": 29400,
+    "skip_on_small_test": true
   }
 }

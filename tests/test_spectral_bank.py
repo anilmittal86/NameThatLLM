@@ -113,6 +113,41 @@ class TestSpectralBank(unittest.TestCase):
             self.assertEqual(P_pred.shape, (N_te, 18))
             self.assertTrue(np.allclose(P_pred.sum(axis=1), 1.0, atol=1e-5))
 
+    def test_spectral_bank_honors_threshold_and_zero_neural_weight(self):
+        rng = np.random.RandomState(7)
+        N_te, d = 6, 32
+        blocks = [rng.randn(N_te, d).astype(np.float32)]
+        prm = {
+            "W_plain": rng.randn(K, d).astype(np.float32) * 0.1,
+            "b_plain": np.zeros(K, dtype=np.float32),
+            "W_center": rng.randn(K, d).astype(np.float32) * 0.5,
+            "b_center": np.zeros(K, dtype=np.float32),
+            "center_blend": 0.35,
+            "labels": list(__import__("namethatllm.config", fromlist=["LABELS"]).LABELS),
+        }
+        D_tfidf = np.full((N_te, N_te), 0.78, dtype=np.float32)
+        np.fill_diagonal(D_tfidf, 0.0)
+        D_neural_1 = np.full((N_te, N_te), 0.10, dtype=np.float32)
+        np.fill_diagonal(D_neural_1, 0.0)
+        D_neural_2 = np.full((N_te, N_te), 0.95, dtype=np.float32)
+        np.fill_diagonal(D_neural_2, 0.0)
+
+        p_zero_1 = predict_spectral_bank(
+            blocks, prm, D_tfidf=D_tfidf, D_neural_sum=D_neural_1, D_neural_weight_total=2.0,
+            max_cluster_size=18, cluster_threshold=0.85, neural_distance_weight=0.0,
+        )
+        p_zero_2 = predict_spectral_bank(
+            blocks, prm, D_tfidf=D_tfidf, D_neural_sum=D_neural_2, D_neural_weight_total=2.0,
+            max_cluster_size=18, cluster_threshold=0.85, neural_distance_weight=0.0,
+        )
+        self.assertTrue(np.array_equal(p_zero_1, p_zero_2))
+
+        p_thr65 = predict_spectral_bank(
+            blocks, prm, D_tfidf=D_tfidf, D_neural_sum=D_neural_1, D_neural_weight_total=2.0,
+            max_cluster_size=18, cluster_threshold=0.65, neural_distance_weight=0.0,
+        )
+        self.assertFalse(np.allclose(p_zero_1, p_thr65))
+
 if __name__ == "__main__":
     unittest.main()
 

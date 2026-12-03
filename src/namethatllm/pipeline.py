@@ -60,8 +60,10 @@ from .spectral_bank import (
     load_spectral_params,
     predict_spectral_bank
 )
+from .glm_likelihood import run_glm_segrun_stage
 from .postprocess import (
     apply_claude_specialist_gate,
+    apply_unified_handwriting_shield,
     damped_sinkhorn,
     run_full_inference_pipeline,
     generate_submission
@@ -754,7 +756,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
     centered_thrs = tuple(float(x) for x in cluster_cfg.get("centered_thresholds", [0.85, 0.72, 0.60]))
     centered_wts = tuple(float(x) for x in cluster_cfg.get("centered_weights", [w85, w72, w60]))
     rep_thr = float(post_cfg.get("cluster_repulsion_threshold", 0.78))
-    all_thrs = tuple(sorted(set(centered_thrs + (0.85, 0.72, 0.65, 0.60, rep_thr)), reverse=True))
+    dp_thr = float(cluster_cfg.get("dp_threshold", 0.85 if topic_ngrams == (1, 2) else 0.65))
+    all_thrs = tuple(sorted(set(centered_thrs + (0.85, 0.72, 0.65, 0.60, rep_thr, dp_thr)), reverse=True))
 
     svc_weight = get_model_weight("svc_4view", default=0.30)
     lex_comp_weight = get_model_weight("lexical_5v", default=0.10)
@@ -957,7 +960,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             if res is not None:
                 if run_submission and len(Z_te_mat) > 0 and tracker_test is not None:
                     U_te = transform_lowram(Z_te_mat, res)
-                    lp_dp = scores_exact_dp(U_te, tracker_test.groups[0.65], res, tracker_test.D_hybrid)
+                    lp_dp = scores_exact_dp(U_te, tracker_test.groups[dp_thr], res, tracker_test.D_hybrid)
                     dp_posteriors.append((dp_w, softmax(lp_dp, axis=1)))
                     spectral_blocks_te.append(project_spectral_block(Z_te_mat, res, prior_scale))
                     del U_te
@@ -967,7 +970,7 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
 
                 if run_benchmark and Z_u_mat is not None and len(Z_u_mat) > 0 and tracker_unseen is not None:
                     U_u = transform_lowram(Z_u_mat, res)
-                    lp_dp_u = scores_exact_dp(U_u, tracker_unseen.groups[0.65], res, tracker_unseen.D_hybrid)
+                    lp_dp_u = scores_exact_dp(U_u, tracker_unseen.groups[dp_thr], res, tracker_unseen.D_hybrid)
                     dp_posteriors_u.append((dp_w, softmax(lp_dp_u, axis=1)))
                     spectral_blocks_u.append(project_spectral_block(Z_u_mat, res, prior_scale))
                     del U_u
@@ -1453,6 +1456,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                     D_neural_sum=tracker_test.D_neural_sum,
                     D_neural_weight_total=tracker_test.D_neural_weight_total,
                     max_cluster_size=max_cl,
+                    cluster_threshold=dp_thr,
+                    neural_distance_weight=neural_dist_w,
                 )
             if run_benchmark and spectral_blocks_u and tracker_unseen is not None:
                 P_spectral_u = predict_spectral_bank(
@@ -1462,6 +1467,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                     D_neural_sum=tracker_unseen.D_neural_sum,
                     D_neural_weight_total=tracker_unseen.D_neural_weight_total,
                     max_cluster_size=max_cl,
+                    cluster_threshold=dp_thr,
+                    neural_distance_weight=neural_dist_w,
                 )
         elif spectral_blocks_tr:
             res_spec = fit_joint_spectral_bank(
@@ -1477,6 +1484,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
                 center_C=center_C,
                 center_blend=center_blend,
                 max_cluster_size=max_cl,
+                cluster_threshold=dp_thr,
+                neural_distance_weight=neural_dist_w,
                 spectral_u_blocks=spectral_blocks_u if (run_benchmark and spectral_blocks_u) else None,
                 D_tfidf_u=tracker_unseen.D_tfidf if tracker_unseen is not None else None,
                 D_neural_sum_u=tracker_unseen.D_neural_sum if tracker_unseen is not None else None,
@@ -1578,6 +1587,34 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
 
     rep_thr = float(post_cfg_eff.get("cluster_repulsion_threshold", rep_thr))
 
+    # Gated GLM-5.3 / GLM-5.3-Flash user-prefix likelihood stage (after GPU trunks freed)
+    glm_cfg = cfg.get("glm_likelihood", {})
+    if "glm_likelihood_beta" not in post_cfg_eff and "beta" in glm_cfg:
+        post_cfg_eff["glm_likelihood_beta"] = float(glm_cfg["beta"])
+    glm_llr_3, glm_scored_mask = None, None
+    if glm_cfg.get("enabled", False) and run_submission and N_test > 0 and not is_smoke:
+        default_curly_mult = float(np.exp(-1.0))
+        P_pre_glm = apply_unified_handwriting_shield(
+            P_mix=P_mix,
+            test_texts=test_texts,
+            log_p_handwriting=log_p_handwriting if "log_p_handwriting" in locals() else None,
+            rule_flags=rule_flags_test if "rule_flags_test" in locals() else None,
+            curly_quote_multiplier=float(post_cfg_eff.get("curly_quote_multiplier", default_curly_mult)),
+            multi_em_dash_log_penalty=float(post_cfg_eff.get("multi_em_dash_log_penalty", 0.0)),
+            straight_contr_log_penalty=float(post_cfg_eff.get("straight_contr_log_penalty", 0.0)),
+            curly_contr_log_penalty=float(post_cfg_eff.get("curly_contr_log_penalty", 0.0)),
+            continuous_hw_weight=float(post_cfg_eff.get("continuous_hw_weight", 0.0)),
+        )
+        glm_llr_3, glm_scored_mask = run_glm_segrun_stage(
+            P_pre_glm=P_pre_glm,
+            test_texts=test_texts,
+            test_ids=test_ids,
+            train_path=train_path,
+            input_dir=input_dir,
+            glm_cfg=glm_cfg,
+            pipeline_start_time=start_time,
+        )
+
     # Run full inference pipeline on TEST (if run_submission)
     if run_submission and N_test > 0:
         P_final = run_full_inference_pipeline(
@@ -1593,6 +1630,8 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
             y_train=train_ref_y,
             train_prior=train_prior,
             groups=tracker_test.groups.get(rep_thr) if tracker_test is not None else None,
+            glm_llr_3=glm_llr_3,
+            glm_scored_mask=glm_scored_mask,
         )
     else:
         P_final = np.ones((N_test, K), dtype=np.float32) / float(K)
@@ -1687,137 +1726,163 @@ def run_submission_pipeline(cfg: Optional[Dict[str, Any]] = None) -> Tuple[pd.Da
     print(f"[Pipeline] Submission generated successfully in {elapsed:.2f}s: {out_parquet} ({len(df_sub)} rows)")
 
     # Export compact local evaluation cache for sub-second offline local tuning
-    try:
-        cache_dict = {
-            "N_test": np.array([N_test], dtype=np.int32),
-            "N_unseen": np.array([N_unseen], dtype=np.int32),
-            "y_unseen": y_unseen.astype(np.int32) if len(y_unseen) > 0 else np.array([], dtype=np.int32),
-            "groups_unseen": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
-            "groups_085_u": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
-            "groups_072_u": tracker_unseen.groups.get(0.72, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
-            "groups_065_u": tracker_unseen.groups.get(0.65, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
-            "groups_060_u": tracker_unseen.groups.get(0.60, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
-            "D_tfidf": tracker_test.D_tfidf.astype(np.float32) if (tracker_test and tracker_test.D_tfidf is not None) else np.zeros((0, 0), dtype=np.float32),
-            "D_hybrid": tracker_test.D_hybrid.astype(np.float32) if (tracker_test and tracker_test.D_hybrid is not None) else np.zeros((0, 0), dtype=np.float32),
-            "D_tfidf_u": tracker_unseen.D_tfidf.astype(np.float32) if (tracker_unseen and tracker_unseen.D_tfidf is not None) else np.zeros((0, 0), dtype=np.float32),
-            "D_hybrid_u": tracker_unseen.D_hybrid.astype(np.float32) if (tracker_unseen and tracker_unseen.D_hybrid is not None) else np.zeros((0, 0), dtype=np.float32),
-            "groups_085": tracker_test.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
-            "groups_072": tracker_test.groups.get(0.72, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
-            "groups_065": tracker_test.groups.get(0.65, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
-            "groups_060": tracker_test.groups.get(0.60, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
-            "model_names": np.array([m["name"] for m in auditor.models], dtype=object),
-            "model_tiers": np.array([m["tier"] for m in auditor.models], dtype=object),
-            "model_prior_weights": np.array([m.get("prior_weight", m["weight"]) for m in auditor.models], dtype=np.float64),
-            "model_learned_weights": np.array([m["weight"] for m in auditor.models], dtype=np.float64),
-            "P_mix": P_mix.astype(np.float32),
-            "P_final": P_final.astype(np.float32),
-            "P_mix_unseen": P_mix_u.astype(np.float32) if len(P_mix_u) > 0 else np.zeros((0, K), dtype=np.float32),
-            "P_final_unseen": P_final_u.astype(np.float32) if len(P_final_u) > 0 else np.zeros((0, K), dtype=np.float32),
-            "test_texts": np.array(test_texts, dtype=object),
-            "unseen_texts": np.array(unseen_texts, dtype=object),
-        }
-        for idx, m in enumerate(auditor.models):
-            cache_dict[f"m_{idx}_unseen_lp"] = m["unseen_lp"].astype(np.float32)
-            cache_dict[f"m_{idx}_test_lp"] = m["test_lp"].astype(np.float32)
-        if "rule_flags_test" in locals() and rule_flags_test is not None:
-            cache_dict["rule_flags_test"] = rule_flags_test.astype(np.float32)
-        if "rule_flags_unseen" in locals() and rule_flags_unseen is not None:
-            cache_dict["rule_flags_unseen"] = rule_flags_unseen.astype(np.float32)
-        if "log_p_handwriting" in locals() and log_p_handwriting is not None:
-            cache_dict["log_p_handwriting"] = log_p_handwriting.astype(np.float32)
-        if "log_p_handwriting_unseen" in locals() and log_p_handwriting_unseen is not None:
-            cache_dict["log_p_handwriting_unseen"] = log_p_handwriting_unseen.astype(np.float32)
-        if "claude_spec_logits" in locals() and claude_spec_logits is not None:
-            cache_dict["claude_spec_logits"] = claude_spec_logits.astype(np.float32)
-        if "claude_spec_logits_u" in locals() and claude_spec_logits_u is not None:
-            cache_dict["claude_spec_logits_u"] = claude_spec_logits_u.astype(np.float32)
-        if "claude_classes" in locals() and claude_classes is not None:
-            cache_dict["claude_classes"] = np.array(claude_classes, dtype=object)
-        if "fitted_art" in locals() and isinstance(fitted_art, dict):
-            cache_dict["cal_model_names"] = np.array(fitted_art.get("model_names", []), dtype=object)
-            cache_dict["cal_T_m"] = np.asarray(fitted_art.get("mean_T_m", []), dtype=np.float64)
-            cache_dict["cal_w_m"] = np.asarray(fitted_art.get("mean_w_m", []), dtype=np.float64)
-            cache_dict["cal_T_global"] = np.array([float(fitted_art.get("mean_T_global", 1.0))], dtype=np.float64)
-            cache_dict["cal_gw"] = np.array([float(fitted_art.get("mean_gw", 0.0))], dtype=np.float64)
-        cache_dict["num_extra"] = np.array([0], dtype=np.int32)
-
-        cache_file_path = working_dir / "local_eval_cache.npz"
-        np.savez_compressed(cache_file_path, **cache_dict)
-        print(f"[Pipeline] Exported compact local evaluation cache: {cache_file_path} ({cache_file_path.stat().st_size} bytes)")
-
-        # Export versioned, standardized benchmark feature bundle
-        if len(features_unseen_dict) > 0 and N_unseen > 0:
-            version_str = cfg.get("version") or os.environ.get("EXPERIMENT_VERSION") or os.environ.get("PIPELINE_VERSION") or "latest"
-            date_str = time.strftime("%Y%m%d")
-            clean_v = version_str.lower() if version_str.lower().startswith("v") else f"v{version_str}"
-            bundle_dir_name = f"{clean_v}_{date_str}"
-
-            # Standard consolidated features file for working_dir
-            feat_save_dict = {
-                "labels": y_unseen.astype(np.int32),
-                "groups_085": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)),
-                "groups_072": tracker_unseen.groups.get(0.72, np.zeros(0, dtype=np.int32)),
-                "groups_065": tracker_unseen.groups.get(0.65, np.zeros(0, dtype=np.int32)),
-                "groups_060": tracker_unseen.groups.get(0.60, np.zeros(0, dtype=np.int32)),
-                "D_tfidf": tracker_unseen.D_tfidf.astype(np.float32) if tracker_unseen.D_tfidf is not None else np.zeros((0, 0), dtype=np.float32),
-                "D_hybrid": tracker_unseen.D_hybrid.astype(np.float32) if tracker_unseen.D_hybrid is not None else np.zeros((0, 0), dtype=np.float32),
+    is_competition_rerun = str(os.environ.get("KAGGLE_IS_COMPETITION_RERUN", "")).strip().lower() not in ("", "0", "false", "no")
+    if is_competition_rerun:
+        print("[Pipeline] Competition rerun detected (KAGGLE_IS_COMPETITION_RERUN); skipping auxiliary local cache export.")
+    else:
+        try:
+            cache_dict = {
+                "N_test": np.array([N_test], dtype=np.int32),
+                "N_unseen": np.array([N_unseen], dtype=np.int32),
+                "y_unseen": y_unseen.astype(np.int32) if len(y_unseen) > 0 else np.array([], dtype=np.int32),
+                "groups_unseen": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
+                "groups_085_u": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
+                "groups_072_u": tracker_unseen.groups.get(0.72, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
+                "groups_065_u": tracker_unseen.groups.get(0.65, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
+                "groups_060_u": tracker_unseen.groups.get(0.60, np.zeros(0, dtype=np.int32)) if tracker_unseen else np.zeros(0, dtype=np.int32),
+                "D_tfidf": tracker_test.D_tfidf.astype(np.float32) if (tracker_test and tracker_test.D_tfidf is not None) else np.zeros((0, 0), dtype=np.float32),
+                "D_hybrid": tracker_test.D_hybrid.astype(np.float32) if (tracker_test and tracker_test.D_hybrid is not None) else np.zeros((0, 0), dtype=np.float32),
+                "D_tfidf_u": tracker_unseen.D_tfidf.astype(np.float32) if (tracker_unseen and tracker_unseen.D_tfidf is not None) else np.zeros((0, 0), dtype=np.float32),
+                "D_hybrid_u": tracker_unseen.D_hybrid.astype(np.float32) if (tracker_unseen and tracker_unseen.D_hybrid is not None) else np.zeros((0, 0), dtype=np.float32),
+                "groups_085": tracker_test.groups.get(0.85, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
+                "groups_072": tracker_test.groups.get(0.72, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
+                "groups_065": tracker_test.groups.get(0.65, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
+                "groups_060": tracker_test.groups.get(0.60, np.zeros(0, dtype=np.int32)) if tracker_test else np.zeros(0, dtype=np.int32),
+                "model_names": np.array([m["name"] for m in auditor.models], dtype=object),
+                "model_tiers": np.array([m["tier"] for m in auditor.models], dtype=object),
+                "model_prior_weights": np.array([m.get("prior_weight", m["weight"]) for m in auditor.models], dtype=np.float64),
+                "model_learned_weights": np.array([m["weight"] for m in auditor.models], dtype=np.float64),
+                "P_mix": P_mix.astype(np.float32),
+                "P_final": P_final.astype(np.float32),
+                "P_mix_unseen": P_mix_u.astype(np.float32) if len(P_mix_u) > 0 else np.zeros((0, K), dtype=np.float32),
+                "P_final_unseen": P_final_u.astype(np.float32) if len(P_final_u) > 0 else np.zeros((0, K), dtype=np.float32),
+                "test_texts": np.array(test_texts, dtype=object),
+                "unseen_texts": np.array(unseen_texts, dtype=object),
             }
-            for k, v in features_unseen_dict.items():
-                feat_save_dict[f"Z_unseen_{k}"] = v
-            feat_file_path = working_dir / "benchmark_1800_features.npz"
-            np.savez_compressed(feat_file_path, **feat_save_dict)
-            print(f"[Pipeline] Exported {len(features_unseen_dict)} benchmark feature representations to: {feat_file_path} ({feat_file_path.stat().st_size} bytes)")
+            if tracker_test is not None:
+                for thr, g_arr in tracker_test.groups.items():
+                    cache_dict[f"groups_{int(round(float(thr) * 100)):03d}"] = np.asarray(g_arr, dtype=np.int32)
+            if tracker_unseen is not None:
+                for thr, g_arr in tracker_unseen.groups.items():
+                    cache_dict[f"groups_{int(round(float(thr) * 100)):03d}_u"] = np.asarray(g_arr, dtype=np.int32)
+            cache_dict["centered_thresholds"] = np.array(centered_thrs, dtype=np.float32)
+            cache_dict["repulsion_threshold"] = np.array([rep_thr], dtype=np.float32)
+            for idx, m in enumerate(auditor.models):
+                cache_dict[f"m_{idx}_unseen_lp"] = m["unseen_lp"].astype(np.float32)
+                cache_dict[f"m_{idx}_test_lp"] = m["test_lp"].astype(np.float32)
+            if "rule_flags_test" in locals() and rule_flags_test is not None:
+                cache_dict["rule_flags_test"] = rule_flags_test.astype(np.float32)
+            if "rule_flags_unseen" in locals() and rule_flags_unseen is not None:
+                cache_dict["rule_flags_unseen"] = rule_flags_unseen.astype(np.float32)
+            if "log_p_handwriting" in locals() and log_p_handwriting is not None:
+                cache_dict["log_p_handwriting"] = log_p_handwriting.astype(np.float32)
+            if "log_p_handwriting_unseen" in locals() and log_p_handwriting_unseen is not None:
+                cache_dict["log_p_handwriting_unseen"] = log_p_handwriting_unseen.astype(np.float32)
+            if "claude_spec_logits" in locals() and claude_spec_logits is not None:
+                cache_dict["claude_spec_logits"] = claude_spec_logits.astype(np.float32)
+            if "claude_spec_logits_u" in locals() and claude_spec_logits_u is not None:
+                cache_dict["claude_spec_logits_u"] = claude_spec_logits_u.astype(np.float32)
+            if "claude_classes" in locals() and claude_classes is not None:
+                cache_dict["claude_classes"] = np.array(claude_classes, dtype=object)
+            if "fitted_art" in locals() and isinstance(fitted_art, dict):
+                cal_names = list(fitted_art.get("model_names", []))
+                raw_tm = fitted_art.get("mean_T_m", {})
+                raw_wm = fitted_art.get("mean_w_m", {})
+                if isinstance(raw_tm, dict):
+                    tm_arr = np.array([float(raw_tm.get(n, 1.0)) for n in cal_names], dtype=np.float64)
+                else:
+                    tm_arr = np.asarray(raw_tm, dtype=np.float64)
+                if isinstance(raw_wm, dict):
+                    wm_arr = np.array([float(raw_wm.get(n, 0.0)) for n in cal_names], dtype=np.float64)
+                else:
+                    wm_arr = np.asarray(raw_wm, dtype=np.float64)
+                cache_dict["cal_model_names"] = np.array(cal_names, dtype=object)
+                cache_dict["cal_T_m"] = tm_arr
+                cache_dict["cal_w_m"] = wm_arr
+                cache_dict["cal_T_global"] = np.array([float(fitted_art.get("mean_T_global", 1.0))], dtype=np.float64)
+                cache_dict["cal_gw"] = np.array([float(fitted_art.get("mean_gw", 0.0))], dtype=np.float64)
+            cache_dict["num_extra"] = np.array([0], dtype=np.int32)
 
-            # Save versioned bundle per model to target directory if available
-            target_dirs = [working_dir / "benchmark_features" / bundle_dir_name]
-            try:
-                this_file = Path(__file__).resolve() if "__file__" in globals() or "__file__" in locals() else None
-                local_features_root = (this_file.parent.parent.parent / "local_data" / "benchmark_features") if this_file is not None else Path("local_data/benchmark_features")
-                if local_features_root.parent.exists():
-                    target_dirs.append(local_features_root / bundle_dir_name)
-            except Exception:
-                pass
+            cache_file_path = working_dir / "local_eval_cache.npz"
+            np.savez_compressed(cache_file_path, **cache_dict)
+            print(f"[Pipeline] Exported compact local evaluation cache: {cache_file_path} ({cache_file_path.stat().st_size} bytes)")
 
-            for bundle_dir in target_dirs:
+            # Export versioned, standardized benchmark feature bundle
+            if len(features_unseen_dict) > 0 and N_unseen > 0:
+                version_str = cfg.get("version") or os.environ.get("EXPERIMENT_VERSION") or os.environ.get("PIPELINE_VERSION") or "latest"
+                date_str = time.strftime("%Y%m%d")
+                clean_v = version_str.lower() if version_str.lower().startswith("v") else f"v{version_str}"
+                bundle_dir_name = f"{clean_v}_{date_str}"
+
+                # Standard consolidated features file for working_dir
+                feat_save_dict = {
+                    "labels": y_unseen.astype(np.int32),
+                    "groups_085": tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)),
+                    "groups_072": tracker_unseen.groups.get(0.72, np.zeros(0, dtype=np.int32)),
+                    "groups_065": tracker_unseen.groups.get(0.65, np.zeros(0, dtype=np.int32)),
+                    "groups_060": tracker_unseen.groups.get(0.60, np.zeros(0, dtype=np.int32)),
+                    "D_tfidf": tracker_unseen.D_tfidf.astype(np.float32) if tracker_unseen.D_tfidf is not None else np.zeros((0, 0), dtype=np.float32),
+                    "D_hybrid": tracker_unseen.D_hybrid.astype(np.float32) if tracker_unseen.D_hybrid is not None else np.zeros((0, 0), dtype=np.float32),
+                }
+                if tracker_unseen is not None:
+                    for thr, g_arr in tracker_unseen.groups.items():
+                        feat_save_dict[f"groups_{int(round(float(thr) * 100)):03d}"] = np.asarray(g_arr, dtype=np.int32)
+                for k, v in features_unseen_dict.items():
+                    feat_save_dict[f"Z_unseen_{k}"] = v
+                feat_file_path = working_dir / "benchmark_1800_features.npz"
+                np.savez_compressed(feat_file_path, **feat_save_dict)
+                print(f"[Pipeline] Exported {len(features_unseen_dict)} benchmark feature representations to: {feat_file_path} ({feat_file_path.stat().st_size} bytes)")
+
+                # Save versioned bundle per model to target directory if available
+                target_dirs = [working_dir / "benchmark_features" / bundle_dir_name]
                 try:
-                    bundle_dir.mkdir(parents=True, exist_ok=True)
-                    models_meta = {}
-                    for model_name, Z_val in features_unseen_dict.items():
-                        model_file = f"Z_unseen_{model_name}_{clean_v}_{date_str}.npz"
-                        m_path = bundle_dir / model_file
-                        np.savez_compressed(
-                            m_path,
-                            Z_unseen=Z_val.astype(np.float16),
-                            labels=y_unseen.astype(np.int32),
-                            groups=tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)),
-                            model_name=model_name,
-                            version=clean_v,
-                            date=date_str,
-                        )
-                        models_meta[model_name] = {
-                            "filename": model_file,
-                            "shape": list(Z_val.shape),
-                            "dtype": str(Z_val.dtype),
-                            "size_mb": round(m_path.stat().st_size / (1024 * 1024), 2),
+                    this_file = Path(__file__).resolve() if "__file__" in globals() or "__file__" in locals() else None
+                    local_features_root = (this_file.parent.parent.parent / "local_data" / "benchmark_features") if this_file is not None else Path("local_data/benchmark_features")
+                    if local_features_root.parent.exists():
+                        target_dirs.append(local_features_root / bundle_dir_name)
+                except Exception:
+                    pass
+
+                for bundle_dir in target_dirs:
+                    try:
+                        bundle_dir.mkdir(parents=True, exist_ok=True)
+                        models_meta = {}
+                        for model_name, Z_val in features_unseen_dict.items():
+                            model_file = f"Z_unseen_{model_name}_{clean_v}_{date_str}.npz"
+                            m_path = bundle_dir / model_file
+                            np.savez_compressed(
+                                m_path,
+                                Z_unseen=Z_val.astype(np.float16),
+                                labels=y_unseen.astype(np.int32),
+                                groups=tracker_unseen.groups.get(0.85, np.zeros(0, dtype=np.int32)),
+                                model_name=model_name,
+                                version=clean_v,
+                                date=date_str,
+                            )
+                            models_meta[model_name] = {
+                                "filename": model_file,
+                                "shape": list(Z_val.shape),
+                                "dtype": str(Z_val.dtype),
+                                "size_mb": round(m_path.stat().st_size / (1024 * 1024), 2),
+                            }
+
+                        # Consolidated bundle archive
+                        master_file = f"benchmark_1800_features_all_models_{clean_v}_{date_str}.npz"
+                        np.savez_compressed(bundle_dir / master_file, **feat_save_dict)
+
+                        # Metadata JSON
+                        meta_content = {
+                            "version": clean_v,
+                            "date": date_str,
+                            "N_samples": int(N_unseen),
+                            "models": models_meta,
+                            "consolidated_file": master_file,
                         }
-
-                    # Consolidated bundle archive
-                    master_file = f"benchmark_1800_features_all_models_{clean_v}_{date_str}.npz"
-                    np.savez_compressed(bundle_dir / master_file, **feat_save_dict)
-
-                    # Metadata JSON
-                    meta_content = {
-                        "version": clean_v,
-                        "date": date_str,
-                        "N_samples": int(N_unseen),
-                        "models": models_meta,
-                        "consolidated_file": master_file,
-                    }
-                    (bundle_dir / "metadata.json").write_text(json.dumps(meta_content, indent=2), encoding="utf-8")
-                    print(f"[Pipeline] Standardized benchmark feature bundle saved to: {bundle_dir}")
-                except Exception as ex_bundle:
-                    print(f"[Pipeline] Note: Could not save bundle to {bundle_dir}: {ex_bundle}")
-    except Exception as e:
-        print(f"[Pipeline] Note: Could not write local evaluation outputs: {e}")
+                        (bundle_dir / "metadata.json").write_text(json.dumps(meta_content, indent=2), encoding="utf-8")
+                        print(f"[Pipeline] Standardized benchmark feature bundle saved to: {bundle_dir}")
+                    except Exception as ex_bundle:
+                        print(f"[Pipeline] Note: Could not save bundle to {bundle_dir}: {ex_bundle}")
+        except Exception as e:
+            print(f"[Pipeline] Note: Could not write local evaluation outputs: {e}")
 
     return df_sub, out_parquet

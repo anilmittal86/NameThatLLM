@@ -20,6 +20,7 @@ import pandas as pd
 
 from .config import FAMILIES, LAB2I, LABELS, SPECIALIST_GROUPS, K, softmax
 from .lexical_engine import extract_handwriting_and_orthographic_features
+from .glm_likelihood import apply_glm_marginal_odds
 
 # =============================================================================
 # 1. WITHIN-FAMILY CONFIDENCE GATES (SPECTRAL / TIE-BREAKER HEURISTICS)
@@ -767,11 +768,14 @@ def run_full_inference_pipeline(
     y_train: np.ndarray | None = None,
     train_prior: np.ndarray | None = None,
     groups: np.ndarray | None = None,
+    glm_llr_3: np.ndarray | None = None,
+    glm_scored_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Unified end-to-end postprocessing pipeline executing all downstream stages:
     1. Claude Specialist Gate (Vectorized, mass-conserving)
     2. Continuous Handwriting & Orthographic Shield (Bayesian log-penalty + continuous density)
+    2.25. Gated GLM-5.3 / GLM-5.3-Flash Marginal Log-Odds Stage (when scored)
     2.5. Damped Injective Cluster Uniqueness Repulsion (when groups & strength > 0)
     3. Sinkhorn Mass Balancing (Iterative row/column equalization)
     4. TypoBayes 37-Marker Hierarchical Beta-Bernoulli Postprocessing
@@ -816,6 +820,11 @@ def run_full_inference_pipeline(
         curly_contr_log_penalty=curly_contr_log_pen,
         continuous_hw_weight=continuous_hw_weight,
     )
+
+    # 2.25. Gated GLM-5.3 / GLM-5.3-Flash Marginal Log-Odds Stage
+    glm_beta = float(post_cfg.get("glm_likelihood_beta", 1.0))
+    if glm_llr_3 is not None and glm_scored_mask is not None and glm_beta > 0.0:
+        P_curr = apply_glm_marginal_odds(P_curr, glm_llr_3, glm_scored_mask, beta=glm_beta)
 
     # 2.5. Damped Injective Cluster Uniqueness Repulsion
     rep_strength = float(post_cfg.get("cluster_repulsion_strength", 0.0))

@@ -76,6 +76,14 @@ from .postprocess import (
     sinkhorn_balancing,
     generate_submission
 )
+from .glm_likelihood import (
+    extract_glm_54_features,
+    fit_glm_view2b_calibrator,
+    select_glm_candidates,
+    compute_glm_llr_3,
+    apply_glm_marginal_odds,
+    run_glm_segrun_stage,
+)
 from .ablation import (
     _text_hash,
     build_unseen_holdout_dataset,
@@ -102,6 +110,7 @@ __all__ = [
     "blend_main_and_complementary", "apply_claude_specialist_gate",
     "build_orthographic_penalty_matrix", "apply_unified_handwriting_shield",
     "apply_curly_quote_shield", "apply_cluster_uniqueness_repulsion", "damped_sinkhorn", "sinkhorn_balancing", "generate_submission",
+    "extract_glm_54_features", "fit_glm_view2b_calibrator", "select_glm_candidates", "compute_glm_llr_3", "apply_glm_marginal_odds", "run_glm_segrun_stage",
     "_text_hash", "build_unseen_holdout_dataset", "UnseenStepwiseAuditor",
     "run_submission_pipeline", "auto_align_and_verify_head"
 ]
